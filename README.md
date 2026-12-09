@@ -17,9 +17,6 @@ Ondes plays music, groups rooms and sets each volume without the phone. It
 talks to the speakers on the local network and needs no Sonos account. It
 also keeps a history of what played in each room. It is built with [egui](https://www.egui.rs) and [fastframe](https://github.com/crmne/fastframe).
 
-The interface is in English and French. Ondes follows the language of macOS,
-and Settings lets you pick one.
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="site/img/lecture-dark.webp">
   <img src="site/img/lecture-light.webp" alt="The Ondes window: the rooms of the house on the left, what the Living Room and Kitchen group plays in the middle, its queue on the right.">
@@ -27,14 +24,34 @@ and Settings lets you pick one.
 
 ## What it does
 
-| Feature | What you can do |
-|---|---|
-| **Rooms** | Add a room to a group or take it out with one switch, set the group's volume and each room's, move the music to another room, rename a room. Move and Roam show their battery. |
-| **Playback** | Play, pause, skip, shuffle and repeat. Reorder the queue by dragging and save it as a Sonos playlist. See the stream's format (FLAC 24 bits · 96 kHz, Hi-Res, Dolby Atmos from the TV) when it is certain. |
-| **Group settings** | Crossfade, a sleep timer that can lower the volume over its last two minutes, bass, treble, loudness, sub, night sound and dialog enhancement when the room has them. Save rooms and volumes as a scene. |
-| **Search** | Search every music service linked to the speakers at once, or browse one. Press ⌘K to play a favourite, a radio or a scene by typing a few letters: "fip kitchen" plays FIP in the Kitchen. |
-| **On the Mac** | A mini player above your windows, a playing view that can take the colours of the record (Settings, Appearance), a menu bar item with the album art, the media keys and Now Playing, and, if you turn it on, the Mac's volume keys on the speakers. |
-| **History** | A journal of every track, station and song a radio announced, room by room, with search. Stats over 7 days, 30 days, a year or all time. Share it between your Macs through iCloud Drive, if you want. |
+Ondes next to the Sonos app for Mac. In bold, what Ondes does better.
+
+| | Ondes | Sonos app for Mac |
+|---|---|---|
+| **Rooms** | | |
+| Add or remove a room from a group | **One switch per room** | In a grouping window |
+| Rename a room | **Yes** | No, mobile app only |
+| Scenes (rooms and volumes saved under a name) | **Yes** | No |
+| **Playback** | | |
+| Sleep timer | **Yes, with an optional fade** | Yes |
+| Stream format (codec, Hi-Res, Dolby Atmos) | **When it is certain, radios and TV included** | No |
+| Alarms | No | Yes |
+| **Music** | | |
+| Search | **All services at once, or one** | One service at a time |
+| Launcher | **Yes, ⌘K** | No |
+| Share the Mac's music library | No | Yes |
+| **History** | | |
+| Listening journal, room by room, with search | **Yes, with the songs radios announce** | No |
+| Stats (top artists, radios, rooms) | **7 days, 30 days, a year or all time** | No |
+| History shared between Macs | **Through iCloud Drive, if you turn it on** | No |
+| **On the Mac** | | |
+| Media keys | **Yes, and Now Playing in Control Center** | Yes |
+| Menu bar item | **Yes, with the album art** | No |
+| Mac volume keys on the speakers | **Yes, if you turn it on** | No |
+
+Sonos facts checked on December 9, 2026, in
+[Sonos's support page](https://support.sonos.com/en/article/supported-features-in-the-sonos-desktop-app)
+and in the Sonos app for Mac 17.2.5.
 
 <table>
   <tr>
