@@ -1,0 +1,49 @@
+name: Bug
+description: Something in Ondes does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search open and closed issues first. Do not paste screenshots of your own house: use `--demo` or crop and redact.
+  - type: input
+    id: version
+    attributes:
+      label: Ondes version
+      description: The version in Finder's Get Info, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: macOS 15.2
+    validations:
+      required: true
+  - type: input
+    id: speakers
+    attributes:
+      label: Sonos products involved
+      placeholder: Era 100, Arc Ultra + Sub 4
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open the Group tab of the Living Room
+        2. Turn on the Kitchen switch
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Run `RUST_LOG=ondes=debug /Applications/Ondes.app/Contents/MacOS/Ondes` in a terminal and paste the lines around the problem. Remove anything personal.
+      render: text

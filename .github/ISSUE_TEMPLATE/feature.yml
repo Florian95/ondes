@@ -1,0 +1,24 @@
+name: Feature
+description: Something Ondes could do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the scope in CONTRIBUTING.md first: setup, updates, Trueplay and alarms stay in the Sonos app.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you imagine
+  - type: textarea
+    id: sonos
+    attributes:
+      label: How the Sonos app handles it
+      description: If it does.

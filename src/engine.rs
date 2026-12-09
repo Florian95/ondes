@@ -1,0 +1,2621 @@
+//! The worker thread: it owns every network call, polls the players and
+//! keeps a [`Model`] the interface reads each frame. The interface never
+//! waits on the network; it sends [`Command`]s and draws the model.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::catalog::{self, Playing};
+use crate::history::{self, Store};
+use crate::i18n::{Lang, l};
+use crate::sonos::{Client, Item, Media, Member, Position, discover};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Playback {
+    Playing,
+    Paused,
+    Stopped,
+    Loading,
+}
+
+impl Playback {
+    /// Playing, or about to: a player loading a track shows Pause, as it
+    /// will play.
+    pub fn sounds(self) -> bool {
+        matches!(self, Self::Playing | Self::Loading)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Nothing,
+    Queue,
+    Radio,
+    Tv,
+    LineIn,
+    /// Another app plays to the room (Spotify Connect, AirPlay).
+    Connect(&'static str),
+}
+
+impl Source {
+    /// Whether the player can skip and seek: a queue, or another app's.
+    pub fn steps(&self) -> bool {
+        matches!(self, Self::Queue | Self::Connect(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+#[derive(Clone, Debug)]
+pub struct Room {
+    pub uuid: String,
+    pub name: String,
+    pub ip: String,
+    pub speakers: usize,
+    /// The models of the players that make it ("Era 100", "Era 100").
+    pub models: Vec<String>,
+    pub volume: u8,
+    pub mute: bool,
+    /// A portable speaker's battery, as the topology last said.
+    pub battery: Option<crate::sonos::Battery>,
+}
+
+impl Room {
+    /// Its players' models, alike ones counted: "2 × Era 100",
+    /// "Beam + Sub Mini". Empty before they are read.
+    pub fn makeup(&self) -> String {
+        let mut counted: Vec<(&str, usize)> = Vec::new();
+        for model in &self.models {
+            match counted.iter_mut().find(|(name, _)| name == model) {
+                Some((_, count)) => *count += 1,
+                None => counted.push((model, 1)),
+            }
+        }
+        counted
+            .iter()
+            .map(|(name, count)| match count {
+                1 => (*name).to_string(),
+                n => format!("{n} × {name}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NowPlaying {
+    pub title: String,
+    pub subtitle: String,
+    pub album: String,
+    pub art: Option<String>,
+    pub duration: Option<u32>,
+    pub elapsed: Option<u32>,
+    pub sampled: Instant,
+    pub source: Source,
+    /// The music service, read from the track's address ("Qobuz").
+    pub service: Option<&'static str>,
+    /// The track's address, which names it in its service.
+    pub uri: String,
+    /// What plays this again from a favourite: the station for a radio,
+    /// the track otherwise; empty for the TV and the inputs.
+    pub address: String,
+    pub track: u32,
+    /// What the stream is made of, when the player says it.
+    pub quality: Option<crate::quality::Quality>,
+}
+
+impl Default for NowPlaying {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            subtitle: String::new(),
+            album: String::new(),
+            art: None,
+            duration: None,
+            elapsed: None,
+            sampled: Instant::now(),
+            source: Source::Nothing,
+            service: None,
+            uri: String::new(),
+            address: String::new(),
+            track: 0,
+            quality: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Group {
+    /// The coordinator's UUID, which also names the group here.
+    pub id: String,
+    pub rooms: Vec<Room>,
+    pub playback: Playback,
+    pub now: NowPlaying,
+    pub volume: u8,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub crossfade: bool,
+    pub sleep: Option<u32>,
+    /// What the TV sends, while the group plays it.
+    pub tv_format: Option<crate::quality::Quality>,
+}
+
+impl Group {
+    /// A group of one room, before its player has been read.
+    pub(crate) fn alone(room: Room) -> Self {
+        Self {
+            id: room.uuid.clone(),
+            rooms: vec![room],
+            playback: Playback::Stopped,
+            now: NowPlaying::default(),
+            volume: 0,
+            shuffle: false,
+            repeat: Repeat::Off,
+            crossfade: false,
+            sleep: None,
+            tv_format: None,
+        }
+    }
+
+    pub fn coordinator(&self) -> &Room {
+        &self.rooms[0]
+    }
+
+    /// Where the track is now, counting the time since the player was
+    /// read, and never past the track's end.
+    pub fn live_elapsed(&self) -> Option<u32> {
+        let now = &self.now;
+        let elapsed = now.elapsed?;
+        let live = if self.playback == Playback::Playing {
+            elapsed + now.sampled.elapsed().as_secs() as u32
+        } else {
+            elapsed
+        };
+        Some(now.duration.map_or(live, |d| live.min(d)))
+    }
+
+    /// What the play button sends: pause while it sounds, play otherwise.
+    pub fn toggle_command(&self) -> Command {
+        if self.playback.sounds() {
+            Command::Pause(self.id.clone())
+        } else {
+            Command::Play(self.id.clone())
+        }
+    }
+
+    pub fn name(&self) -> String {
+        let first = &self.rooms[0].name;
+        match (self.rooms.len(), crate::i18n::lang()) {
+            (1, _) => first.clone(),
+            (2, Lang::Fr) => format!("{first} et {}", self.rooms[1].name),
+            (2, Lang::En) => format!("{first} & {}", self.rooms[1].name),
+            (n, Lang::Fr) => format!("{first} et {} autres", n - 1),
+            (n, Lang::En) => format!("{first} + {} more", n - 1),
+        }
+    }
+
+    /// Every room's name, for the history: "Salon, Cuisine".
+    pub fn room_list(&self) -> String {
+        self.rooms
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join(history::ROOMS_SEPARATOR)
+    }
+
+    pub fn muted(&self) -> bool {
+        self.rooms.iter().all(|r| r.mute)
+    }
+}
+
+/// A room's sound settings, read when its settings are shown.
+#[derive(Clone, Debug, Default)]
+pub struct Audio {
+    pub bass: i32,
+    pub treble: i32,
+    pub loudness: bool,
+    pub night: Option<bool>,
+    pub dialog: Option<bool>,
+    pub sub: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Searching,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub status: Status,
+    pub groups: Vec<Group>,
+    pub favorites: Arc<Vec<Item>>,
+    pub playlists: Arc<Vec<Item>>,
+    /// The focused group's queue: its coordinator and its tracks.
+    pub queue: (String, Arc<Vec<Item>>),
+    pub audio: HashMap<String, Audio>,
+    /// The last failed action, shown for a few seconds.
+    pub error: Option<(String, Instant)>,
+    /// The focused group's cover on disk, for the Now Playing panel: its
+    /// address and its file.
+    pub cover: Option<(String, std::path::PathBuf)>,
+    /// What played, newest first.
+    pub history: Arc<Vec<history::Entry>>,
+    /// Who the history is shared with, when it is.
+    pub sharing: Option<history::Sharing>,
+    /// Values just set, by key (`state:<group>`, `vol:<room>`): readings
+    /// do not overwrite them until then, while the players catch up.
+    pub holds: HashMap<String, Instant>,
+    /// Actions asked and not yet confirmed by the players, by key
+    /// (`track:<group>`, `queue:<group>`, `fav`).
+    pub pending: HashMap<String, Pending>,
+    /// Since when no player answers (the Wi-Fi off, another network):
+    /// what they show is old, and nothing can be sent to them.
+    pub offline: Option<Instant>,
+}
+
+/// An action the players have not confirmed yet.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub asked: Instant,
+    /// When the player accepted it: only a reading taken after this can
+    /// confirm it.
+    pub done: Option<Instant>,
+    /// What will play, when the action says (a track or a station).
+    pub preview: Option<Item>,
+    /// The group's track when asked, to see it change.
+    pub before: String,
+}
+
+/// How long an unconfirmed action shows as pending, at most.
+const PENDING_LIMIT: Duration = Duration::from_secs(8);
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            status: Status::Searching,
+            groups: Vec::new(),
+            favorites: Arc::default(),
+            playlists: Arc::default(),
+            queue: (String::new(), Arc::default()),
+            audio: HashMap::new(),
+            error: None,
+            cover: None,
+            history: Arc::default(),
+            sharing: None,
+            holds: HashMap::new(),
+            pending: HashMap::new(),
+            offline: None,
+        }
+    }
+}
+
+impl Model {
+    /// Whether the players answer.
+    pub fn live(&self) -> bool {
+        self.offline.is_none()
+    }
+
+    /// Whether `command` can go now: one for the players waits for them
+    /// to answer again rather than failing slowly on each.
+    pub fn accepts(&self, command: &Command) -> bool {
+        self.live() || !command.needs_players()
+    }
+
+    fn set_live(&mut self, live: bool) {
+        match (live, self.offline) {
+            (true, Some(_)) => self.offline = None,
+            (false, None) => self.offline = Some(Instant::now()),
+            _ => {}
+        }
+    }
+
+    pub fn group(&self, id: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn rooms(&self) -> impl Iterator<Item = &Room> {
+        self.groups.iter().flat_map(|g| g.rooms.iter())
+    }
+
+    fn held(&self, key: &str) -> bool {
+        self.holds
+            .get(key)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    fn hold(&mut self, key: String) {
+        self.holds.insert(key, Instant::now() + HOLD);
+    }
+
+    /// Whether an action under `key` waits for the players.
+    pub fn busy(&self, key: &str) -> bool {
+        self.pending
+            .get(key)
+            .is_some_and(|p| p.asked.elapsed() < PENDING_LIMIT)
+    }
+
+    /// The track change a group waits for: next, previous, or something
+    /// chosen to play.
+    pub fn changing(&self, group: &str) -> Option<&Pending> {
+        self.pending
+            .get(&format!("track:{group}"))
+            .filter(|p| p.asked.elapsed() < PENDING_LIMIT)
+    }
+
+    /// Whether a group waits for its players: a track asked for, or a
+    /// player still loading one.
+    pub fn waiting(&self, group: &Group) -> bool {
+        self.changing(&group.id).is_some() || group.playback == Playback::Loading
+    }
+
+    /// Shows what each group was asked to play before its players say
+    /// so. For display only: the address, the queue position and the
+    /// history keep what really plays.
+    pub fn preview(&mut self) {
+        let shown: Vec<(String, Item)> = self
+            .groups
+            .iter()
+            .filter_map(|g| Some((g.id.clone(), self.changing(&g.id)?.preview.clone()?)))
+            .collect();
+        for (id, item) in shown {
+            if let Some(g) = group(self, &id) {
+                g.now.title = item.title;
+                g.now.subtitle = item.artist;
+                g.now.album = item.album;
+                if item.art.is_some() {
+                    g.now.art = item.art;
+                }
+            }
+        }
+    }
+
+    fn ask(&mut self, key: String, group: &str, preview: Option<Item>) {
+        let before = self.group(group).map(now_key).unwrap_or_default();
+        self.pending.insert(
+            key,
+            Pending {
+                asked: Instant::now(),
+                done: None,
+                preview,
+                before,
+            },
+        );
+    }
+}
+
+/// What a group plays, to see it change.
+fn now_key(group: &Group) -> String {
+    format!("{}\n{}", group.now.uri, group.now.title)
+}
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// The group the window shows: polled every second, its queue loaded.
+    Focus(String),
+    Play(String),
+    Pause(String),
+    Next(String),
+    Previous(String),
+    Seek(String, u32),
+    PlayTrack(String, u32),
+    PlayMode(String, bool, Repeat),
+    Crossfade(String, bool),
+    Sleep(String, Option<u32>),
+    Volume(String, u8),
+    Mute(String, bool),
+    GroupVolume(String, u8),
+    GroupMute(String, bool),
+    LoadAudio(String),
+    Bass(String, i32),
+    Treble(String, i32),
+    Loudness(String, bool),
+    Eq(String, &'static str, i32),
+    /// Plays a favourite, a track or a station in a group: a collection
+    /// replaces the queue, a track goes in after the one playing.
+    PlayItem(String, Item),
+    /// Adds to a group's queue, at its end or after the track playing.
+    Enqueue(String, Item, bool),
+    Join(String, String),
+    Leave(String),
+    RemoveTrack(String, u32),
+    /// Moves a queued track (from 1) before the one at a place (one past
+    /// the end puts it last).
+    MoveTrack(String, u32, u32),
+    /// Saves the queue as a Sonos playlist, under a name.
+    SaveQueue(String, String),
+    ClearQueue(String),
+    /// Empties the history; shared, on every Mac or on this one only.
+    ClearHistory(bool),
+    /// Takes one listening out of the history, on every Mac.
+    ForgetHeard(crate::history::Entry),
+    /// Adds to the Sonos favourites, through a group's player.
+    AddFavorite(String, Item),
+    /// Removes a Sonos favourite (`FV:2/7`), through a group's player.
+    RemoveFavorite(String, String),
+    /// Moves what a group plays to one room, which goes on alone: the
+    /// group's id, the room's UUID, the group's other rooms.
+    Transfer(String, String, Vec<String>),
+    /// Renames a room on the players: its UUID, its name until now, the
+    /// new one.
+    RenameRoom(String, String, String),
+    /// How many days the history keeps; none keeps it all.
+    KeepHistory(Option<u32>),
+    /// Whether the history is shared with the other Macs, through
+    /// iCloud Drive.
+    ShareHistory(bool),
+    /// Whether the volume goes down over a sleep timer's last minutes.
+    FadeOnSleep(bool),
+    /// Everything at once: after the Mac wakes, say.
+    Refresh,
+}
+
+impl Command {
+    /// Whether it goes to the players; the history is kept here.
+    fn needs_players(&self) -> bool {
+        !matches!(
+            self,
+            Command::Focus(_)
+                | Command::ClearHistory(_)
+                | Command::ForgetHeard(_)
+                | Command::KeepHistory(_)
+                | Command::ShareHistory(_)
+                | Command::FadeOnSleep(_)
+                | Command::Refresh
+        )
+    }
+}
+
+pub struct Engine {
+    pub model: Arc<Mutex<Model>>,
+    commands: Sender<Message>,
+    ctx: egui::Context,
+}
+
+/// What the worker receives: a command, or a pass of readings done in
+/// the background.
+enum Message {
+    Command(Command),
+    Read(Instant, Vec<(Due, Reading)>),
+}
+
+impl Engine {
+    pub fn start(ctx: egui::Context) -> Self {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (commands, receiver) = channel();
+        let shared = Arc::clone(&model);
+        let own = commands.clone();
+        let worker_ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("sonos".into())
+            .spawn(move || Worker::new(shared, receiver, own, worker_ctx).run())
+            .expect("the worker thread starts");
+        Self {
+            model,
+            commands,
+            ctx,
+        }
+    }
+
+    /// The `--demo` house: `model` as it opens, and commands answered by
+    /// `demo::respond` instead of players.
+    pub fn demo(ctx: egui::Context, model: Model) -> Self {
+        let model = Arc::new(Mutex::new(model));
+        let (commands, receiver) = channel();
+        let shared = Arc::clone(&model);
+        let worker_ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("demo".into())
+            .spawn(move || {
+                while let Ok(message) = receiver.recv() {
+                    if let (Message::Command(command), Ok(mut model)) = (message, shared.lock()) {
+                        crate::demo::respond(&mut model, &command);
+                    }
+                    worker_ctx.request_repaint();
+                }
+            })
+            .expect("the demo thread starts");
+        Self {
+            model,
+            commands,
+            ctx,
+        }
+    }
+
+    /// Shows what the command changes at once, then hands it to the
+    /// worker: a click never waits for the players to answer.
+    pub fn send(&self, command: Command) {
+        if let Ok(mut model) = self.model.lock() {
+            if !model.accepts(&command) {
+                return;
+            }
+            predict(&mut model, &command);
+        }
+        // A click from the tray or a media key brings no egui event.
+        self.ctx.request_repaint();
+        // The worker only stops with the app.
+        let _ = self.commands.send(Message::Command(command));
+    }
+
+    pub fn snapshot(&self) -> Model {
+        self.model.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+}
+
+/// How long a value the user just set wins over what polling reads, so a
+/// slider does not jump back while the player catches up.
+const HOLD: Duration = Duration::from_millis(1800);
+
+struct Worker {
+    model: Arc<Mutex<Model>>,
+    receiver: Receiver<Message>,
+    /// For the background reads to post their answers.
+    own: Sender<Message>,
+    ctx: egui::Context,
+    client: Client,
+    seed: Option<String>,
+    focus: Option<String>,
+    /// Whether a pass of readings is out.
+    reading: bool,
+    /// When the last command on a group or a room ended: a reading taken
+    /// before is out of date.
+    acted: HashMap<String, Instant>,
+    last_topology: Option<Instant>,
+    last_light: HashMap<String, Instant>,
+    last_settings: HashMap<String, Instant>,
+    last_favorites: Option<Instant>,
+    queue_key: (String, u32, Option<Instant>),
+    media: HashMap<String, Media>,
+    /// Each group's last track address, to read the media only when it
+    /// changes.
+    tracks: HashMap<String, String>,
+    /// The last cover tried, saved or not, so a failed download is not
+    /// retried on every pass.
+    cover_tried: Option<String>,
+    /// Each player's model by its address, read once.
+    models: HashMap<String, String>,
+    history: Store,
+    /// When the other Macs' history was last read.
+    last_shared: Option<Instant>,
+    /// Each group's song as last read while it played: a song that
+    /// shows while the player is still loading it counts once it plays.
+    last_heard: HashMap<String, NowPlaying>,
+    fade_on_sleep: bool,
+    /// Each running sleep timer: the time it had left when read, and when.
+    sleep_clocks: HashMap<String, (u32, Instant)>,
+    /// The groups whose volume goes down as their timer ends.
+    fades: HashMap<String, Fade>,
+}
+
+/// How long before a sleep timer ends the volume starts going down.
+const FADE: u32 = 120;
+
+/// A group fading out as its sleep timer ends.
+struct Fade {
+    /// The group's volume when the fade began.
+    from: u8,
+    /// The last volume set, to see the user take over.
+    last: u8,
+    /// Each room's volume when the fade began, set again once it stops.
+    rooms: Vec<(String, u8)>,
+    /// The user moved the volume: the fade stops and gives nothing back.
+    dropped: bool,
+}
+
+/// What a sleeping group's fade does next.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Wait,
+    /// The timer entered its last minutes: keep the volumes as they are.
+    Start,
+    /// Set the group's volume lower.
+    Lower(u8),
+    /// The user turned it up: leave it as it is from now on.
+    Drop,
+    /// The fade ended after the user took over: nothing to give back.
+    Forget,
+    /// Give each room its volume back.
+    Restore,
+}
+
+/// The next step of a group's fade, from the time its timer has left
+/// (none once it is off), whether it plays, and its volume now.
+fn fade_step(fade: Option<&Fade>, left: Option<u32>, playing: bool, volume: u8, on: bool) -> Step {
+    let running = playing && on && left.is_some_and(|left| left <= FADE);
+    let Some(fade) = fade else {
+        return if running { Step::Start } else { Step::Wait };
+    };
+    match (running, fade.dropped) {
+        // Stopped by the timer, timer off or put back, fading turned off.
+        (false, true) => Step::Forget,
+        (false, false) => Step::Restore,
+        (true, true) => Step::Wait,
+        (true, false) if volume > fade.last.saturating_add(2) => Step::Drop,
+        (true, false) => {
+            let target = faded(fade.from, left.unwrap_or(0));
+            if target < fade.last {
+                Step::Lower(target)
+            } else {
+                Step::Wait
+            }
+        }
+    }
+}
+
+/// The volume a fade sets with `left` seconds to go.
+fn faded(from: u8, left: u32) -> u8 {
+    (u32::from(from) * left.min(FADE)).div_ceil(FADE) as u8
+}
+
+impl Worker {
+    fn new(
+        model: Arc<Mutex<Model>>,
+        receiver: Receiver<Message>,
+        own: Sender<Message>,
+        ctx: egui::Context,
+    ) -> Self {
+        Self {
+            model,
+            receiver,
+            own,
+            ctx,
+            client: Client::new(),
+            seed: None,
+            focus: None,
+            reading: false,
+            acted: HashMap::new(),
+            last_topology: None,
+            last_light: HashMap::new(),
+            last_settings: HashMap::new(),
+            last_favorites: None,
+            queue_key: (String::new(), 0, None),
+            media: HashMap::new(),
+            tracks: HashMap::new(),
+            cover_tried: None,
+            models: HashMap::new(),
+            history: Store::open(),
+            last_shared: None,
+            last_heard: HashMap::new(),
+            fade_on_sleep: true,
+            sleep_clocks: HashMap::new(),
+            fades: HashMap::new(),
+        }
+    }
+
+    fn run(mut self) {
+        self.publish_history();
+        loop {
+            match self.receiver.recv_timeout(Duration::from_millis(200)) {
+                Ok(first) => {
+                    let mut commands = Vec::new();
+                    let mut passes = Vec::new();
+                    for message in std::iter::once(first).chain(self.receiver.try_iter()) {
+                        match message {
+                            Message::Command(command) => commands.push(command),
+                            Message::Read(started, readings) => passes.push((started, readings)),
+                        }
+                    }
+                    for command in coalesce(commands) {
+                        self.apply(command);
+                    }
+                    for (started, readings) in passes {
+                        self.reading = false;
+                        let answered = readings.iter().any(|(_, r)| r.reached());
+                        if answered {
+                            self.with_model(|m| m.set_live(true));
+                        } else if !readings.is_empty() {
+                            // No player answered: ask the house now
+                            // whether it is still there.
+                            self.last_topology = None;
+                        }
+                        for (due, reading) in readings {
+                            self.apply_reading(&due, reading, started);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            // Here, not in the poll: the history stays shared without
+            // the players.
+            if stale(self.last_shared, Duration::from_secs(15)) {
+                self.last_shared = Some(Instant::now());
+                if self.history.sync() {
+                    self.publish_history();
+                }
+            }
+            self.poll();
+        }
+    }
+
+    fn with_model(&self, edit: impl FnOnce(&mut Model)) {
+        if let Ok(mut model) = self.model.lock() {
+            edit(&mut model);
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn held(&self, key: &str) -> bool {
+        self.model.lock().is_ok_and(|m| m.held(key))
+    }
+
+    fn fail(&self, error: String) {
+        log::warn!("{error}");
+        self.with_model(|m| m.error = Some((error, Instant::now())));
+    }
+
+    fn ip_of(&self, uuid: &str) -> Option<String> {
+        let model = self.model.lock().ok()?;
+        model.rooms().find(|r| r.uuid == uuid).map(|r| r.ip.clone())
+    }
+
+    fn poll(&mut self) {
+        let now = Instant::now();
+        if self.seed.is_none() {
+            match discover(Duration::from_secs(6)) {
+                Ok(ip) => self.seed = Some(ip),
+                Err(error) => {
+                    self.with_model(|m| {
+                        m.status = Status::Failed(error);
+                        m.set_live(false);
+                    });
+                    std::thread::sleep(Duration::from_secs(3));
+                    return;
+                }
+            }
+        }
+        if stale(self.last_topology, Duration::from_secs(8)) {
+            self.refresh_topology();
+        }
+        // The reads go out in the background, one thread per group, and
+        // come back as a message: commands do not wait for them.
+        let due = if self.reading {
+            Vec::new()
+        } else {
+            self.due_groups(now)
+        };
+        if !due.is_empty() {
+            self.reading = true;
+            let client = self.client.clone();
+            let own = self.own.clone();
+            let started = Instant::now();
+            std::thread::spawn(move || {
+                let client = &client;
+                let readings: Vec<(Due, Reading)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = due
+                        .into_iter()
+                        .map(|due| {
+                            scope.spawn(move || {
+                                let reading = read_group(client, &due);
+                                (due, reading)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+                let _ = own.send(Message::Read(started, readings));
+            });
+        }
+        if stale(self.last_favorites, Duration::from_secs(120)) {
+            self.refresh_library();
+        }
+        self.refresh_queue(false);
+        self.refresh_cover();
+        self.fade_sleepers();
+    }
+
+    /// Lowers the volume of a group whose sleep timer ends soon, and
+    /// gives each room its volume back once the timer has stopped it.
+    fn fade_sleepers(&mut self) {
+        let ids: Vec<String> = self
+            .sleep_clocks
+            .keys()
+            .chain(self.fades.keys())
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        for id in ids {
+            let Some((playing, volume, rooms, ip)) = self.model.lock().ok().and_then(|m| {
+                m.group(&id).map(|g| {
+                    (
+                        g.playback.sounds(),
+                        g.volume,
+                        g.rooms
+                            .iter()
+                            .map(|r| (r.uuid.clone(), r.volume))
+                            .collect::<Vec<_>>(),
+                        g.coordinator().ip.clone(),
+                    )
+                })
+            }) else {
+                self.sleep_clocks.remove(&id);
+                self.fades.remove(&id);
+                continue;
+            };
+            let left = self
+                .sleep_clocks
+                .get(&id)
+                .map(|(left, at)| left.saturating_sub(at.elapsed().as_secs() as u32));
+            if !playing {
+                self.sleep_clocks.remove(&id);
+            }
+            let fade = self.fades.get(&id);
+            let step = fade_step(fade, left, playing, volume, self.fade_on_sleep);
+            match step {
+                Step::Wait => {}
+                Step::Start => {
+                    self.fades.insert(
+                        id,
+                        Fade {
+                            from: volume,
+                            last: volume,
+                            rooms,
+                            dropped: false,
+                        },
+                    );
+                }
+                Step::Lower(target) => {
+                    if let Some(fade) = self.fades.get_mut(&id) {
+                        fade.last = target;
+                    }
+                    if self.client.set_group_volume(&ip, target).is_ok() {
+                        self.with_model(|m| {
+                            m.hold(format!("gvol:{id}"));
+                            if let Some(g) = group(m, &id) {
+                                g.volume = target;
+                            }
+                        });
+                    }
+                }
+                Step::Drop => {
+                    if let Some(fade) = self.fades.get_mut(&id) {
+                        fade.dropped = true;
+                    }
+                }
+                Step::Forget => {
+                    self.fades.remove(&id);
+                }
+                Step::Restore => {
+                    let rooms = self.fades.remove(&id).map(|f| f.rooms).unwrap_or_default();
+                    for (uuid, volume) in rooms {
+                        if let Some(ip) = self.ip_of(&uuid)
+                            && self.client.set_volume(&ip, volume).is_ok()
+                        {
+                            self.with_model(|m| {
+                                m.hold(format!("vol:{uuid}"));
+                                edit_room(m, &uuid, |r| r.volume = volume);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Saves the focused group's cover to a file when it changes: macOS
+    /// shows only a file in its Now Playing panel.
+    fn refresh_cover(&mut self) {
+        let Some(focus) = self.focus.clone() else {
+            return;
+        };
+        let Ok(art) = self
+            .model
+            .lock()
+            .map(|m| m.group(&focus).and_then(|g| g.now.art.clone()))
+        else {
+            return;
+        };
+        if art == self.cover_tried {
+            return;
+        }
+        self.cover_tried = art.clone();
+        // Downloaded aside: a slow image host must not hold commands up.
+        let client = self.client.clone();
+        let model = Arc::clone(&self.model);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let file = art.as_ref().and_then(|url| {
+                let bytes = client.fetch(url).ok()?;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(url, &mut hasher);
+                let path = std::env::temp_dir().join(format!(
+                    "ondes-cover-{:x}.jpg",
+                    std::hash::Hasher::finish(&hasher)
+                ));
+                std::fs::write(&path, bytes).ok()?;
+                Some(path)
+            });
+            if let Ok(mut m) = model.lock() {
+                m.cover = art.zip(file);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_topology(&mut self) {
+        let Some(seed) = self.seed.clone() else {
+            return;
+        };
+        self.last_topology = Some(Instant::now());
+        if self.held("topology") {
+            return;
+        }
+        let topology = match self.client.topology(&seed) {
+            Ok(t) => t,
+            Err(error) => {
+                // The seed may have left; look for another player next
+                // time. The window says the players are out of reach.
+                log::warn!("{error}");
+                self.seed = None;
+                self.with_model(|m| m.set_live(false));
+                return;
+            }
+        };
+        // A player's model is read once; one that does not answer is not
+        // asked again on every pass.
+        for ip in topology
+            .iter()
+            .flat_map(|g| &g.members)
+            .flat_map(|m| &m.players)
+        {
+            if !self.models.contains_key(ip) {
+                let model = self.client.model(ip).unwrap_or_else(|error| {
+                    log::warn!("{error}");
+                    String::new()
+                });
+                self.models.insert(ip.clone(), model);
+            }
+        }
+        let models = &self.models;
+        self.with_model(|model| {
+            model.set_live(true);
+            let old: HashMap<String, Room> =
+                model.rooms().map(|r| (r.uuid.clone(), r.clone())).collect();
+            let old_groups: HashMap<String, Group> =
+                model.groups.drain(..).map(|g| (g.id.clone(), g)).collect();
+            for group in topology {
+                let rooms: Vec<Room> = group
+                    .members
+                    .iter()
+                    .map(|m: &Member| {
+                        let previous = old.get(&m.uuid);
+                        Room {
+                            uuid: m.uuid.clone(),
+                            name: m.name.clone(),
+                            ip: m.ip.clone(),
+                            speakers: m.speakers,
+                            models: m
+                                .players
+                                .iter()
+                                .filter_map(|ip| models.get(ip).filter(|n| !n.is_empty()).cloned())
+                                .collect(),
+                            volume: previous.map_or(0, |r| r.volume),
+                            mute: previous.is_some_and(|r| r.mute),
+                            battery: m.battery,
+                        }
+                    })
+                    .collect();
+                if rooms.is_empty() {
+                    continue;
+                }
+                let id = rooms[0].uuid.clone();
+                let mut entry = old_groups
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| Group::alone(rooms[0].clone()));
+                entry.rooms = rooms;
+                model.groups.push(entry);
+            }
+            model
+                .groups
+                .sort_by_key(|g| g.coordinator().name.to_lowercase());
+            model.status = Status::Ready;
+        });
+    }
+
+    /// The groups whose state or settings are due for a read: the one on
+    /// screen every second, the others every three.
+    fn due_groups(&mut self, now: Instant) -> Vec<Due> {
+        let groups: Vec<(String, String, Members, bool)> = self
+            .model
+            .lock()
+            .map(|m| {
+                m.groups
+                    .iter()
+                    .map(|g| {
+                        let members = g
+                            .rooms
+                            .iter()
+                            .map(|r| (r.uuid.clone(), r.ip.clone()))
+                            .collect();
+                        let tv = g.now.source == Source::Tv;
+                        (g.id.clone(), g.coordinator().ip.clone(), members, tv)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut due = Vec::new();
+        for (id, ip, members, tv) in groups {
+            let focused = self.focus.as_deref() == Some(id.as_str());
+            let every = Duration::from_millis(if focused { 1000 } else { 3000 });
+            let light = stale(self.last_light.get(&id).copied(), every);
+            if light {
+                self.last_light.insert(id.clone(), now);
+            }
+            let settings_every = Duration::from_secs(if focused { 4 } else { 15 });
+            let mut settings = stale(self.last_settings.get(&id).copied(), settings_every);
+            if settings {
+                self.last_settings.insert(id.clone(), now);
+                settings = !self.held(&format!("mode:{id}"));
+            }
+            if light || settings {
+                due.push(Due {
+                    known_track: self.tracks.get(&id).cloned(),
+                    id,
+                    ip,
+                    focused,
+                    members,
+                    light,
+                    settings,
+                    tv,
+                });
+            }
+        }
+        due
+    }
+
+    fn apply_reading(&mut self, due: &Due, reading: Reading, started: Instant) {
+        let id = due.id.as_str();
+        // Taken before a command on this group or one of its rooms ended:
+        // it may show the state before. Read again instead.
+        let acted = std::iter::once(id)
+            .chain(due.members.iter().map(|(uuid, _)| uuid.as_str()))
+            .filter_map(|key| self.acted.get(key))
+            .max();
+        if acted.is_some_and(|at| *at > started) {
+            self.last_light.remove(id);
+            return;
+        }
+        if let Some(media) = &reading.media {
+            self.media.insert(id.to_string(), media.clone());
+        }
+        match reading.sleep {
+            Some(Some(left)) => {
+                self.sleep_clocks.insert(id.to_string(), (left, started));
+            }
+            Some(None) => {
+                self.sleep_clocks.remove(id);
+            }
+            None => {}
+        }
+        if let Some(position) = &reading.position {
+            self.tracks.insert(id.to_string(), position.uri.clone());
+        }
+        let media = self.media.get(id).cloned().unwrap_or_default();
+        let state_held = self.held(&format!("state:{id}"));
+        let group_volume_held = self.held(&format!("gvol:{id}"));
+        let at = unix_now();
+        let mut heard = Vec::new();
+        let mut last_heard = self.last_heard.get(id).cloned();
+        let held_rooms: Vec<String> = reading
+            .volumes
+            .iter()
+            .filter(|(uuid, ..)| self.held(&format!("vol:{uuid}")))
+            .map(|(uuid, ..)| uuid.clone())
+            .collect();
+        self.with_model(|model| {
+            let Some(group) = group(model, id) else {
+                return;
+            };
+            if let (Some(state), false) = (&reading.state, state_held) {
+                group.playback = match state.as_str() {
+                    "PLAYING" => Playback::Playing,
+                    "PAUSED_PLAYBACK" => Playback::Paused,
+                    "TRANSITIONING" => Playback::Loading,
+                    _ => Playback::Stopped,
+                };
+            }
+            if let Some(position) = &reading.position {
+                let now = now_playing(position, &media, &due.ip);
+                // What plays the track again: for one another app plays,
+                // its service's address, not the app's session.
+                let track = if now.address.is_empty() {
+                    &position.uri
+                } else {
+                    &now.address
+                };
+                heard = listen(&mut last_heard, group, &now, track, &media.uri, at);
+                group.now = now;
+            }
+            if let (Some(volume), false) = (reading.group_volume, group_volume_held) {
+                group.volume = volume;
+            }
+            for (uuid, volume, mute) in reading.volumes {
+                if held_rooms.contains(&uuid) {
+                    continue;
+                }
+                if let Some(room) = group.rooms.iter_mut().find(|r| r.uuid == uuid) {
+                    if let Some(v) = volume {
+                        room.volume = v;
+                    }
+                    if let Some(m) = mute {
+                        room.mute = m;
+                    }
+                }
+            }
+            if let Some(mode) = &reading.mode {
+                let (shuffle, repeat) = parse_play_mode(mode);
+                group.shuffle = shuffle;
+                group.repeat = repeat;
+            }
+            if let Some(crossfade) = reading.crossfade {
+                group.crossfade = crossfade;
+            }
+            if let Some(sleep) = reading.sleep {
+                group.sleep = sleep;
+            }
+            if !due.tv {
+                group.tv_format = None;
+            } else if let Some(code) = reading.tv_input {
+                group.tv_format = crate::quality::from_tv_input(code);
+            }
+            let key = format!("track:{id}");
+            let current = now_key(group);
+            if reading.position.is_some()
+                && model
+                    .pending
+                    .get(&key)
+                    .is_some_and(|p| confirms(p, started, &current))
+            {
+                model.pending.remove(&key);
+            }
+        });
+        if let Some(now) = last_heard {
+            self.last_heard.insert(id.to_string(), now);
+        }
+        self.note(heard);
+    }
+
+    /// Keeps what was heard and shows the history again if it grew.
+    fn note(&mut self, entries: Vec<history::Entry>) {
+        let mut added = false;
+        for entry in entries {
+            added |= self.history.note(entry);
+        }
+        if added {
+            self.publish_history();
+        }
+    }
+
+    fn publish_history(&self) {
+        let entries = Arc::new(self.history.entries.clone());
+        let sharing = self.history.sharing();
+        self.with_model(|m| {
+            m.history = entries;
+            m.sharing = sharing;
+        });
+    }
+
+    fn refresh_library(&mut self) {
+        let Some(seed) = self.seed.clone() else {
+            return;
+        };
+        let started = Instant::now();
+        self.last_favorites = Some(started);
+        let favorites = self.client.browse(&seed, "FV:2", 500);
+        let playlists = self.client.browse(&seed, "SQ:", 500);
+        self.with_model(|model| {
+            if let Ok(favorites) = favorites {
+                model.favorites = Arc::new(favorites);
+                // The heart's change is now the players' own list.
+                if model
+                    .pending
+                    .get("fav")
+                    .is_some_and(|p| p.done.is_some_and(|done| done < started))
+                {
+                    model.pending.remove("fav");
+                }
+            }
+            if let Ok(playlists) = playlists {
+                model.playlists = Arc::new(playlists);
+            }
+        });
+    }
+
+    /// Reloads the focused group's queue when its track changed, every
+    /// 20 seconds, or when `force`d after an edit.
+    fn refresh_queue(&mut self, force: bool) {
+        let Some(focus) = self.focus.clone() else {
+            return;
+        };
+        let (ip, track) = match self.model.lock().ok().and_then(|m| {
+            m.group(&focus)
+                .map(|g| (g.coordinator().ip.clone(), g.now.track))
+        }) {
+            Some(found) => found,
+            None => return,
+        };
+        let (key, last_track, at) = &self.queue_key;
+        let stale =
+            force || *key != focus || *last_track != track || stale(*at, Duration::from_secs(20));
+        if !stale {
+            return;
+        }
+        self.queue_key = (focus.clone(), track, Some(Instant::now()));
+        if let Ok(items) = self.client.browse(&ip, "Q:0", QUEUE_READ) {
+            let items: Vec<Item> = items
+                .into_iter()
+                .map(|mut item| {
+                    item.art = item.art.map(|art| absolute(&art, &ip));
+                    item
+                })
+                .collect();
+            self.with_model(|m| m.queue = (focus, Arc::new(items)));
+        }
+    }
+
+    fn apply(&mut self, command: Command) {
+        let edited = match &command {
+            Command::Bass(uuid, _)
+            | Command::Treble(uuid, _)
+            | Command::Loudness(uuid, _)
+            | Command::Eq(uuid, ..) => Some(uuid.clone()),
+            _ => None,
+        };
+        let target = target(&command).map(str::to_string);
+        let key = pending_key(&command);
+        let result = self.execute(command);
+        let ended = Instant::now();
+        if let Some(target) = &target {
+            self.acted.insert(target.clone(), ended);
+        }
+        match result {
+            Ok(()) => self.with_model(|m| {
+                if let Some(pending) = key.as_ref().and_then(|k| m.pending.get_mut(k)) {
+                    pending.done = Some(ended);
+                }
+            }),
+            Err(error) => {
+                // The players said no: drop what was shown ahead of them
+                // and read them again, so the screen shows what is.
+                self.with_model(|m| {
+                    if let Some(key) = &key {
+                        m.pending.remove(key);
+                    }
+                    if let Some(target) = &target {
+                        for kind in ["state", "mode", "vol", "gvol"] {
+                            m.holds.remove(&format!("{kind}:{target}"));
+                        }
+                    }
+                    m.holds.remove("topology");
+                    // A setting the player refused: the panel reads the
+                    // room's settings again.
+                    if let Some(uuid) = &edited {
+                        m.audio.remove(uuid);
+                    }
+                });
+                if let Some(target) = &target {
+                    self.last_light.remove(target);
+                }
+                self.last_topology = None;
+                self.last_favorites = None;
+                self.refresh_queue(true);
+                self.fail(error);
+            }
+        }
+    }
+
+    fn execute(&mut self, command: Command) -> Result<(), String> {
+        let ip = |worker: &Self, uuid: &str| {
+            worker.ip_of(uuid).ok_or_else(|| {
+                l(
+                    "Cette pièce n'est plus sur le réseau.",
+                    "This room is no longer on the network.",
+                )
+                .to_string()
+            })
+        };
+        match command {
+            Command::Focus(id) => {
+                self.focus = Some(id.clone());
+                self.last_light.remove(&id);
+                self.last_settings.remove(&id);
+            }
+            Command::Refresh => {
+                self.last_topology = None;
+                self.last_favorites = None;
+                self.last_light.clear();
+                self.last_settings.clear();
+            }
+            Command::Play(id) => {
+                self.client.transport(&ip(self, &id)?, "Play")?;
+            }
+            Command::Pause(id) => {
+                // A radio or a TV input cannot pause; it stops.
+                let address = ip(self, &id)?;
+                if self.client.transport(&address, "Pause").is_err() {
+                    self.client.transport(&address, "Stop")?;
+                }
+            }
+            // Past the queue's ends, Sonos declines: say so plainly.
+            Command::Next(id) => {
+                self.client
+                    .transport(&ip(self, &id)?, "Next")
+                    .map_err(|e| {
+                        step_refused(
+                            e,
+                            l(
+                                "Pas de titre suivant dans la file.",
+                                "No next track in the queue.",
+                            ),
+                        )
+                    })?;
+                self.last_light.remove(&id);
+            }
+            Command::Previous(id) => {
+                self.client
+                    .transport(&ip(self, &id)?, "Previous")
+                    .map_err(|e| {
+                        step_refused(
+                            e,
+                            l(
+                                "Pas de titre précédent dans la file.",
+                                "No previous track in the queue.",
+                            ),
+                        )
+                    })?;
+                self.last_light.remove(&id);
+            }
+            Command::Seek(id, seconds) => {
+                let target = format!(
+                    "{}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                );
+                self.client.seek(&ip(self, &id)?, "REL_TIME", &target)?;
+            }
+            Command::PlayTrack(id, track) => {
+                let address = ip(self, &id)?;
+                if !self.on_queue(&id) {
+                    self.client.set_uri(&address, &queue_uri(&id), "")?;
+                }
+                self.client.seek(&address, "TRACK_NR", &track.to_string())?;
+                self.client.transport(&address, "Play")?;
+                self.last_light.remove(&id);
+            }
+            Command::PlayMode(id, shuffle, repeat) => {
+                let mode = play_mode(shuffle, repeat);
+                self.client.set_play_mode(&ip(self, &id)?, mode)?;
+            }
+            Command::Crossfade(id, on) => {
+                self.client.set_crossfade(&ip(self, &id)?, on)?;
+            }
+            Command::Sleep(id, minutes) => {
+                self.client.set_sleep_timer(&ip(self, &id)?, minutes)?;
+                self.last_settings.remove(&id);
+            }
+            Command::Volume(uuid, volume) => {
+                self.client.set_volume(&ip(self, &uuid)?, volume)?;
+            }
+            Command::Mute(uuid, mute) => {
+                self.client.set_mute(&ip(self, &uuid)?, mute)?;
+            }
+            Command::GroupVolume(id, volume) => {
+                self.client.set_group_volume(&ip(self, &id)?, volume)?;
+                // The rooms move with the group; read them back soon.
+                self.last_light.remove(&id);
+            }
+            Command::GroupMute(id, mute) => {
+                self.client.set_group_mute(&ip(self, &id)?, mute)?;
+            }
+            Command::LoadAudio(uuid) => {
+                let address = ip(self, &uuid)?;
+                let audio = Audio {
+                    bass: self.client.tone(&address, "GetBass")?,
+                    treble: self.client.tone(&address, "GetTreble")?,
+                    loudness: self.client.tone(&address, "GetLoudness")? == 1,
+                    // Only home-theatre players answer these; a soundbar
+                    // alone has no satellites to tell it apart.
+                    night: self.client.eq(&address, "NightMode").ok().map(|v| v == 1),
+                    dialog: self.client.eq(&address, "DialogLevel").ok().map(|v| v == 1),
+                    sub: self.client.eq(&address, "SubGain").ok(),
+                };
+                self.with_model(|m| {
+                    m.audio.insert(uuid, audio);
+                });
+            }
+            Command::Bass(uuid, level) => {
+                self.client.set_tone(&ip(self, &uuid)?, "Bass", level)?;
+            }
+            Command::Treble(uuid, level) => {
+                self.client.set_tone(&ip(self, &uuid)?, "Treble", level)?;
+            }
+            Command::Loudness(uuid, on) => {
+                self.client.set_loudness(&ip(self, &uuid)?, on)?;
+            }
+            Command::Eq(uuid, kind, value) => {
+                self.client.set_eq(&ip(self, &uuid)?, kind, value)?;
+            }
+            Command::PlayItem(id, item) => {
+                let address = ip(self, &id)?;
+                let queue = queue_uri(&id);
+                let kind = catalog::playing(&item.uri);
+                if kind == Playing::Collection || item.id.starts_with("SQ:") {
+                    self.client.clear_queue(&address)?;
+                    self.client
+                        .enqueue(&address, &item.uri, &item.metadata, None)?;
+                    self.client.set_uri(&address, &queue, "")?;
+                } else if kind == Playing::Stream {
+                    self.client.set_uri(&address, &item.uri, &item.metadata)?;
+                } else {
+                    let after = self.playing_track(&id);
+                    let number = self
+                        .client
+                        .enqueue(&address, &item.uri, &item.metadata, after)?;
+                    if after.is_none() {
+                        self.client.set_uri(&address, &queue, "")?;
+                    }
+                    self.client
+                        .seek(&address, "TRACK_NR", &number.to_string())?;
+                }
+                self.client.transport(&address, "Play")?;
+                self.last_light.remove(&id);
+                self.media.remove(&id);
+                self.refresh_queue(true);
+            }
+            Command::Enqueue(id, item, next) => {
+                let after = if next { self.playing_track(&id) } else { None };
+                self.client
+                    .enqueue(&ip(self, &id)?, &item.uri, &item.metadata, after)?;
+                self.refresh_queue(true);
+                self.with_model(|m| {
+                    m.pending.remove(&format!("queue:{id}"));
+                });
+            }
+            Command::Join(uuid, coordinator) => {
+                self.regroup_soon();
+                self.client.join(&ip(self, &uuid)?, &coordinator)?;
+            }
+            Command::Leave(uuid) => {
+                self.regroup_soon();
+                self.client.leave(&ip(self, &uuid)?)?;
+            }
+            Command::Transfer(id, to, others) => self.transfer(&id, &to, &others)?,
+            Command::RemoveTrack(id, track) => {
+                self.client.remove_from_queue(&ip(self, &id)?, track)?;
+                self.refresh_queue(true);
+                self.with_model(|m| {
+                    m.pending.remove(&format!("queue:{id}"));
+                });
+            }
+            Command::MoveTrack(id, track, before) => {
+                self.client.move_in_queue(&ip(self, &id)?, track, before)?;
+                self.refresh_queue(true);
+                self.with_model(|m| {
+                    m.pending.remove(&format!("queue:{id}"));
+                });
+            }
+            Command::SaveQueue(id, title) => {
+                self.client.save_queue(&ip(self, &id)?, &title)?;
+                // The playlists are read again on the next pass.
+                self.last_favorites = None;
+            }
+            Command::ClearQueue(id) => {
+                self.client.clear_queue(&ip(self, &id)?)?;
+                self.refresh_queue(true);
+                self.with_model(|m| {
+                    m.pending.remove(&format!("queue:{id}"));
+                });
+            }
+            Command::AddFavorite(id, item) => {
+                self.client
+                    .add_favorite(&ip(self, &id)?, &catalog::favorite(&item))?;
+                self.last_favorites = None;
+            }
+            Command::RemoveFavorite(id, favorite) => {
+                self.client.remove_favorite(&ip(self, &id)?, &favorite)?;
+                self.last_favorites = None;
+            }
+            Command::RenameRoom(uuid, from, to) => {
+                self.client.rename_room(&ip(self, &uuid)?, &to)?;
+                self.history.renamed(unix_now(), &from, &to);
+                self.publish_history();
+                self.last_topology = None;
+            }
+            Command::ClearHistory(everywhere) => {
+                self.history.clear(everywhere);
+                self.publish_history();
+            }
+            Command::ForgetHeard(entry) => {
+                self.history.forget(&entry);
+                self.publish_history();
+            }
+            Command::KeepHistory(days) => {
+                self.history.keep(days);
+                self.publish_history();
+            }
+            Command::ShareHistory(on) => {
+                let folder = history::icloud_folder().filter(|_| on);
+                self.history.share(folder, &history::mac_name());
+                self.last_shared = Some(Instant::now());
+                self.publish_history();
+            }
+            Command::FadeOnSleep(on) => self.fade_on_sleep = on,
+        }
+        Ok(())
+    }
+
+    /// Reads the topology again two seconds from now rather than at
+    /// once, when Sonos has not regrouped yet.
+    fn regroup_soon(&mut self) {
+        self.last_topology = Some(Instant::now() - Duration::from_secs(6));
+    }
+
+    /// Whether the group's player was last read playing its own queue.
+    fn on_queue(&self, id: &str) -> bool {
+        self.media.get(id).is_some_and(|m| m.uri == queue_uri(id))
+    }
+
+    /// The room joins the group, takes it over with its queue and place,
+    /// then the group's other rooms leave it.
+    fn transfer(&mut self, id: &str, to: &str, others: &[String]) -> Result<(), String> {
+        let gone = |worker: &Self, uuid: &str| {
+            worker.ip_of(uuid).ok_or_else(|| {
+                l(
+                    "Cette pièce n'est plus sur le réseau.",
+                    "This room is no longer on the network.",
+                )
+                .to_string()
+            })
+        };
+        let from = gone(self, id)?;
+        let target = gone(self, to)?;
+        self.regroup_soon();
+        if !others.iter().any(|uuid| uuid == to) {
+            self.client.join(&target, id)?;
+        }
+        // The coordinator takes a moment to count the room in.
+        let mut handed = Err(String::new());
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(600));
+            handed = self.client.hand_over(&from, to);
+            if handed.is_ok() {
+                break;
+            }
+        }
+        handed?;
+        for uuid in others.iter().filter(|uuid| *uuid != to) {
+            self.client.leave(&gone(self, uuid)?)?;
+        }
+        Ok(())
+    }
+
+    /// The queue's track playing in a group, when the group plays its
+    /// queue: what comes next goes in after it.
+    fn playing_track(&self, id: &str) -> Option<u32> {
+        if !self.on_queue(id) {
+            return None;
+        }
+        let model = self.model.lock().ok()?;
+        model.group(id).map(|g| g.now.track).filter(|t| *t > 0)
+    }
+}
+
+/// What a group's new reading adds to the history, while it plays.
+/// Compared with the song last read playing, not with the reading just
+/// before: a song first read while the player still loads it counts at
+/// the next reading, once it plays.
+fn listen(
+    last_heard: &mut Option<NowPlaying>,
+    group: &Group,
+    now: &NowPlaying,
+    track: &str,
+    media: &str,
+    at: i64,
+) -> Vec<history::Entry> {
+    if group.playback != Playback::Playing {
+        return Vec::new();
+    }
+    let before = last_heard.as_ref().unwrap_or(&group.now);
+    let heard = history::heard(&group.room_list(), before, now, track, media, at);
+    *last_heard = Some(now.clone());
+    heard
+}
+
+/// What a command changes, shown before the players answer: the value
+/// it sets, held against readings for a while, or the action marked
+/// pending until a reading confirms it.
+fn predict(model: &mut Model, command: &Command) {
+    match command {
+        Command::ForgetHeard(entry) => {
+            let left = model.history.iter().filter(|e| *e != entry).cloned();
+            model.history = Arc::new(left.collect());
+        }
+        Command::Play(id) => {
+            model.hold(format!("state:{id}"));
+            set_playback(model, id, Playback::Playing);
+        }
+        Command::Pause(id) => {
+            model.hold(format!("state:{id}"));
+            set_playback(model, id, Playback::Paused);
+        }
+        Command::Next(id) | Command::Previous(id) | Command::PlayTrack(id, _) => {
+            model.ask(format!("track:{id}"), id, None);
+        }
+        Command::PlayItem(id, item) => {
+            model.ask(format!("track:{id}"), id, Some(item.clone()));
+        }
+        Command::Seek(id, seconds) => {
+            if let Some(g) = group(model, id) {
+                g.now.elapsed = Some(*seconds);
+                g.now.sampled = Instant::now();
+            }
+        }
+        Command::PlayMode(id, shuffle, repeat) => {
+            model.hold(format!("mode:{id}"));
+            if let Some(g) = group(model, id) {
+                g.shuffle = *shuffle;
+                g.repeat = *repeat;
+            }
+        }
+        Command::Crossfade(id, on) => {
+            model.hold(format!("mode:{id}"));
+            if let Some(g) = group(model, id) {
+                g.crossfade = *on;
+            }
+        }
+        Command::Volume(uuid, volume) => {
+            model.hold(format!("vol:{uuid}"));
+            edit_room(model, uuid, |r| r.volume = *volume);
+        }
+        Command::Mute(uuid, mute) => {
+            model.hold(format!("vol:{uuid}"));
+            edit_room(model, uuid, |r| r.mute = *mute);
+        }
+        Command::GroupVolume(id, volume) => {
+            model.hold(format!("gvol:{id}"));
+            if let Some(g) = group(model, id) {
+                g.volume = *volume;
+            }
+        }
+        Command::GroupMute(id, mute) => {
+            let rooms: Vec<String> = model
+                .group(id)
+                .map(|g| g.rooms.iter().map(|r| r.uuid.clone()).collect())
+                .unwrap_or_default();
+            for uuid in rooms {
+                model.hold(format!("vol:{uuid}"));
+                edit_room(model, &uuid, |r| r.mute = *mute);
+            }
+        }
+        Command::Bass(uuid, level) => edit_audio(model, uuid, |a| a.bass = *level),
+        Command::Treble(uuid, level) => edit_audio(model, uuid, |a| a.treble = *level),
+        Command::Loudness(uuid, on) => edit_audio(model, uuid, |a| a.loudness = *on),
+        Command::Eq(uuid, kind, value) => edit_audio(model, uuid, |a| match *kind {
+            "NightMode" => a.night = Some(*value == 1),
+            "DialogLevel" => a.dialog = Some(*value == 1),
+            _ => a.sub = Some(*value),
+        }),
+        Command::RenameRoom(uuid, _, to) => {
+            model.hold("topology".to_string());
+            edit_room(model, uuid, |r| r.name = to.clone());
+        }
+        Command::Transfer(id, to, _) => transfer(model, id, to),
+        Command::Join(uuid, coordinator) => move_room(model, uuid, Some(coordinator)),
+        Command::Leave(uuid) => move_room(model, uuid, None),
+        Command::Enqueue(id, ..) | Command::RemoveTrack(id, _) => {
+            model.ask(format!("queue:{id}"), id, None);
+        }
+        Command::MoveTrack(id, track, before) => {
+            model.ask(format!("queue:{id}"), id, None);
+            if model.queue.0 == *id {
+                move_track(Arc::make_mut(&mut model.queue.1), *track, *before);
+            }
+        }
+        Command::ClearQueue(id) => {
+            model.ask(format!("queue:{id}"), id, None);
+            if model.queue.0 == *id {
+                model.queue.1 = Arc::default();
+            }
+        }
+        Command::AddFavorite(id, item) => {
+            model.ask("fav".into(), id, None);
+            // No id until the players list it: the heart shows it kept.
+            Arc::make_mut(&mut model.favorites).push(Item {
+                id: String::new(),
+                ..item.clone()
+            });
+        }
+        Command::RemoveFavorite(id, favorite) => {
+            model.ask("fav".into(), id, None);
+            Arc::make_mut(&mut model.favorites).retain(|f| f.id != *favorite);
+        }
+        _ => {}
+    }
+}
+
+/// The group or room a command acts on.
+fn target(command: &Command) -> Option<&str> {
+    match command {
+        Command::Play(id)
+        | Command::Pause(id)
+        | Command::Next(id)
+        | Command::Previous(id)
+        | Command::Seek(id, _)
+        | Command::PlayTrack(id, _)
+        | Command::PlayMode(id, ..)
+        | Command::Crossfade(id, _)
+        | Command::Sleep(id, _)
+        | Command::Volume(id, _)
+        | Command::Mute(id, _)
+        | Command::GroupVolume(id, _)
+        | Command::GroupMute(id, _)
+        | Command::PlayItem(id, _)
+        | Command::Enqueue(id, ..)
+        | Command::Join(id, _)
+        | Command::Leave(id)
+        | Command::RemoveTrack(id, _)
+        | Command::MoveTrack(id, ..)
+        | Command::SaveQueue(id, _)
+        | Command::ClearQueue(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// The pending action a command marks, if it marks one.
+fn pending_key(command: &Command) -> Option<String> {
+    match command {
+        Command::Next(id)
+        | Command::Previous(id)
+        | Command::PlayTrack(id, _)
+        | Command::PlayItem(id, _) => Some(format!("track:{id}")),
+        Command::Enqueue(id, ..)
+        | Command::RemoveTrack(id, _)
+        | Command::MoveTrack(id, ..)
+        | Command::ClearQueue(id) => Some(format!("queue:{id}")),
+        Command::AddFavorite(..) | Command::RemoveFavorite(..) => Some("fav".into()),
+        _ => None,
+    }
+}
+
+/// Whether a reading confirms a track change: taken after the player
+/// accepted it, and showing another track, or taken long enough after
+/// that the player has caught up (playing again what played is no
+/// change to see).
+fn confirms(pending: &Pending, started: Instant, current: &str) -> bool {
+    pending
+        .done
+        .is_some_and(|done| started > done && (current != pending.before || started >= done + HOLD))
+}
+
+/// Moves a queued track (from 1) before the one at `before`, as Sonos
+/// does, so the list shows the new order before the queue is read again.
+pub fn move_track<T>(list: &mut Vec<T>, track: u32, before: u32) {
+    let Some(from) = (track as usize).checked_sub(1).filter(|f| *f < list.len()) else {
+        return;
+    };
+    let item = list.remove(from);
+    let to = (before as usize).saturating_sub(1);
+    let to = if to > from { to - 1 } else { to };
+    list.insert(to.min(list.len()), item);
+}
+
+/// Whether `every` has passed since `at`, or there was no `at`.
+/// How many queued tracks are read: a longer queue is cut there.
+pub const QUEUE_READ: u32 = 1000;
+
+/// A refused step becomes `plain`; other errors stay as they are.
+fn step_refused(error: String, plain: &str) -> String {
+    if crate::sonos::refused(&error) {
+        log::info!("{error}");
+        plain.to_string()
+    } else {
+        error
+    }
+}
+
+fn stale(at: Option<Instant>, every: Duration) -> bool {
+    at.is_none_or(|t| t.elapsed() > every)
+}
+
+fn group<'a>(model: &'a mut Model, id: &str) -> Option<&'a mut Group> {
+    model.groups.iter_mut().find(|g| g.id == id)
+}
+
+fn set_playback(model: &mut Model, id: &str, playback: Playback) {
+    if let Some(g) = group(model, id) {
+        // Keep the clock where it is when pausing.
+        if g.playback == Playback::Playing && playback != Playback::Playing {
+            g.now.elapsed = g
+                .now
+                .elapsed
+                .map(|e| e + g.now.sampled.elapsed().as_secs() as u32);
+        }
+        g.now.sampled = Instant::now();
+        g.playback = playback;
+    }
+}
+
+fn edit_room(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Room)) {
+    if let Some(room) = model
+        .groups
+        .iter_mut()
+        .flat_map(|g| g.rooms.iter_mut())
+        .find(|r| r.uuid == uuid)
+    {
+        edit(room);
+    }
+}
+
+fn edit_audio(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Audio)) {
+    edit(model.audio.entry(uuid.to_string()).or_default());
+}
+
+/// Moves a room into a group, or into a group of its own, before the
+/// players confirm it.
+fn move_room(model: &mut Model, uuid: &str, into: Option<&str>) {
+    model.hold("topology".to_string());
+    let Some(room) = model.rooms().find(|r| r.uuid == uuid).cloned() else {
+        return;
+    };
+    for group in &mut model.groups {
+        group.rooms.retain(|r| r.uuid != uuid);
+    }
+    model.groups.retain(|g| !g.rooms.is_empty());
+    match into.and_then(|id| group(model, id)) {
+        Some(group) => group.rooms.push(room),
+        None => model.groups.push(Group::alone(room)),
+    }
+}
+
+/// What plays in a group shows in the room it moves to, alone; the
+/// group's other rooms each stand alone.
+fn transfer(model: &mut Model, id: &str, to: &str) {
+    let Some(source) = model.group(id).cloned() else {
+        return;
+    };
+    let Some(room) = model.rooms().find(|r| r.uuid == to).cloned() else {
+        return;
+    };
+    model.hold("topology".to_string());
+    for group in &mut model.groups {
+        group
+            .rooms
+            .retain(|r| r.uuid != to && !source.rooms.iter().any(|s| s.uuid == r.uuid));
+    }
+    model.groups.retain(|g| !g.rooms.is_empty());
+    for left in source.rooms.iter().filter(|r| r.uuid != to) {
+        model.groups.push(Group::alone(left.clone()));
+    }
+    model.groups.push(Group {
+        id: to.to_string(),
+        volume: room.volume,
+        rooms: vec![room],
+        sleep: None,
+        ..source
+    });
+}
+
+/// Each room of a group, by UUID and address.
+type Members = Vec<(String, String)>;
+
+/// A group to read on this pass, with what the read needs to know.
+struct Due {
+    id: String,
+    ip: String,
+    focused: bool,
+    /// Every room's UUID and address: each room's level shows in the
+    /// house list, so every group reads them.
+    members: Members,
+    known_track: Option<String>,
+    light: bool,
+    settings: bool,
+    /// It plays the TV: its soundbar says what the TV sends.
+    tv: bool,
+}
+
+/// What a group's players answered; a failed call leaves its field empty.
+#[derive(Default)]
+struct Reading {
+    state: Option<String>,
+    position: Option<Position>,
+    media: Option<Media>,
+    group_volume: Option<u8>,
+    volumes: Vec<(String, Option<u8>, Option<bool>)>,
+    mode: Option<String>,
+    crossfade: Option<bool>,
+    sleep: Option<Option<u32>>,
+    /// The soundbar's code for what the TV sends.
+    tv_input: Option<u32>,
+}
+
+impl Reading {
+    /// Whether the player answered at all.
+    fn reached(&self) -> bool {
+        self.state.is_some()
+            || self.position.is_some()
+            || self.group_volume.is_some()
+            || self.mode.is_some()
+    }
+}
+
+/// Whether the media must be read again: the track address changed, or
+/// it could not be read.
+fn track_changed(track: Option<&str>, known: Option<&str>) -> bool {
+    track.is_none_or(|track| known != Some(track))
+}
+
+/// Reads a group without touching the model, so groups read in parallel.
+fn read_group(client: &Client, due: &Due) -> Reading {
+    let mut reading = Reading::default();
+    if due.light {
+        reading.state = client.transport_state(&due.ip).ok();
+        reading.position = client.position(&due.ip).ok();
+        let track = reading.position.as_ref().map(|p| p.uri.as_str());
+        if due.focused || track_changed(track, due.known_track.as_deref()) {
+            reading.media = client.media(&due.ip).ok();
+        }
+        reading.group_volume = client.group_volume(&due.ip).ok();
+        reading.volumes = due
+            .members
+            .iter()
+            .map(|(uuid, ip)| (uuid.clone(), client.volume(ip).ok(), client.mute(ip).ok()))
+            .collect();
+    }
+    if due.settings {
+        reading.mode = client.play_mode(&due.ip).ok();
+        reading.crossfade = client.crossfade(&due.ip).ok();
+        reading.sleep = client.sleep_timer(&due.ip).ok();
+        if due.tv {
+            reading.tv_input = client.tv_input(&due.ip).ok();
+        }
+    }
+    reading
+}
+
+/// Keeps only the last volume of each room and group in a batch, so a
+/// slider dragged quickly sends one value, not thirty.
+fn coalesce(batch: Vec<Command>) -> Vec<Command> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<Command> = batch
+        .into_iter()
+        .rev()
+        .filter(|command| match command {
+            Command::Volume(uuid, _) => seen.insert(format!("vol:{uuid}")),
+            Command::GroupVolume(id, _) => seen.insert(format!("gvol:{id}")),
+            Command::Bass(uuid, _) => seen.insert(format!("bass:{uuid}")),
+            Command::Treble(uuid, _) => seen.insert(format!("treble:{uuid}")),
+            Command::Eq(uuid, kind, _) => seen.insert(format!("eq:{uuid}:{kind}")),
+            // The settings tab asks every frame until the answer arrives.
+            Command::LoadAudio(uuid) => seen.insert(format!("audio:{uuid}")),
+            _ => true,
+        })
+        .collect();
+    kept.reverse();
+    kept
+}
+
+fn absolute(art: &str, ip: &str) -> String {
+    if art.starts_with('/') {
+        format!("http://{ip}:1400{art}")
+    } else {
+        art.to_string()
+    }
+}
+
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A music service's name, from the `sid` of an address.
+pub fn service(uri: &str) -> Option<&'static str> {
+    let sid = uri.split("sid=").nth(1)?.split('&').next()?;
+    Some(match sid {
+        "9" => "Spotify",
+        "31" => "Qobuz",
+        "204" => "Apple Music",
+        "2" => "Deezer",
+        "160" => "SoundCloud",
+        "284" => "YouTube Music",
+        "254" | "333" => "TuneIn",
+        "303" => "Sonos Radio",
+        "585" => "Radio France",
+        _ => return None,
+    })
+}
+
+/// The address of a group's own queue.
+fn queue_uri(id: &str) -> String {
+    format!("x-rincon-queue:{id}#0")
+}
+
+fn source(media_uri: &str, track_uri: &str) -> Source {
+    let uri = if media_uri.is_empty() {
+        track_uri
+    } else {
+        media_uri
+    };
+    if uri.is_empty() {
+        Source::Nothing
+    } else if uri.starts_with("x-sonos-htastream:") {
+        Source::Tv
+    } else if uri.starts_with("x-rincon-stream:") {
+        Source::LineIn
+    } else if uri.starts_with("x-sonos-vli:") {
+        if uri.contains("airplay") {
+            Source::Connect("AirPlay")
+        } else if uri.contains("spotify") {
+            Source::Connect("Spotify Connect")
+        } else {
+            Source::Connect(l("une autre app", "another app"))
+        }
+    } else if uri.starts_with("x-rincon-queue:") {
+        Source::Queue
+    } else if catalog::playing(uri) == Playing::Stream {
+        Source::Radio
+    } else {
+        Source::Queue
+    }
+}
+
+fn now_playing(position: &crate::sonos::Position, media: &Media, ip: &str) -> NowPlaying {
+    let source = source(&media.uri, &position.uri);
+    let mut now = NowPlaying {
+        title: position.title.clone(),
+        subtitle: position.artist.clone(),
+        album: position.album.clone(),
+        art: position.art.as_deref().map(|a| absolute(a, ip)),
+        duration: position.duration.filter(|d| *d > 0),
+        elapsed: position.elapsed,
+        sampled: Instant::now(),
+        service: service(&position.uri).or_else(|| service(&media.uri)),
+        source: source.clone(),
+        uri: position.uri.clone(),
+        address: match source {
+            Source::Radio if !media.uri.is_empty() => media.uri.clone(),
+            Source::Radio | Source::Queue => position.uri.clone(),
+            Source::Connect(_) if catalog::service_id(&position.res).is_some() => {
+                position.res.clone()
+            }
+            _ => String::new(),
+        },
+        track: position.track,
+        quality: crate::quality::from_stream_info(
+            &position.stream_info,
+            position.res.contains("spotify") || position.uri.contains("spotify"),
+        ),
+    };
+    match source {
+        Source::Radio => {
+            // A radio's track title is often its stream's file name
+            // ("fip-hifi.aac"); the station's own name reads better.
+            let stream = position.stream_content.trim();
+            let looks_like_file = |s: &str| !s.contains(' ') && s.contains('.');
+            // The player's own states while it connects ("ZPSTR_BUFFERING").
+            let stream = if stream.starts_with("ZPSTR_") {
+                ""
+            } else {
+                stream
+            };
+            if !media.title.is_empty() {
+                now.title = media.title.clone();
+            }
+            if now.art.is_none() {
+                now.art = media.art.as_deref().map(|a| absolute(a, ip));
+            }
+            now.subtitle = if stream.is_empty() || looks_like_file(stream) {
+                String::new()
+            } else {
+                stream.to_string()
+            };
+            now.album.clear();
+        }
+        Source::Tv => {
+            now.title = l("Télévision", "TV").into();
+            now.subtitle = l("Entrée audio de la télé", "TV audio input").into();
+        }
+        Source::LineIn => {
+            now.title = l("Entrée ligne", "Line in").into();
+            now.subtitle.clear();
+        }
+        Source::Nothing => {
+            now.title.clear();
+            now.subtitle.clear();
+        }
+        Source::Queue | Source::Connect(_) => {}
+    }
+    now
+}
+
+pub fn play_mode(shuffle: bool, repeat: Repeat) -> &'static str {
+    match (shuffle, repeat) {
+        (false, Repeat::Off) => "NORMAL",
+        (false, Repeat::All) => "REPEAT_ALL",
+        (false, Repeat::One) => "REPEAT_ONE",
+        (true, Repeat::Off) => "SHUFFLE_NOREPEAT",
+        (true, Repeat::All) => "SHUFFLE",
+        (true, Repeat::One) => "SHUFFLE_REPEAT_ONE",
+    }
+}
+
+fn parse_play_mode(mode: &str) -> (bool, Repeat) {
+    match mode {
+        "REPEAT_ALL" => (false, Repeat::All),
+        "REPEAT_ONE" => (false, Repeat::One),
+        "SHUFFLE_NOREPEAT" => (true, Repeat::Off),
+        "SHUFFLE" => (true, Repeat::All),
+        "SHUFFLE_REPEAT_ONE" => (true, Repeat::One),
+        _ => (false, Repeat::Off),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_means_never_set_or_old() {
+        assert!(stale(None, Duration::from_secs(1)));
+        assert!(!stale(Some(Instant::now()), Duration::from_secs(60)));
+        assert!(stale(
+            Some(Instant::now() - Duration::from_secs(5)),
+            Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn only_a_queue_or_another_app_steps() {
+        assert!(Source::Queue.steps() && Source::Connect("AirPlay").steps());
+        assert!(!Source::Radio.steps() && !Source::Tv.steps() && !Source::Nothing.steps());
+    }
+
+    #[test]
+    fn streams_of_every_kind_are_radio() {
+        assert_eq!(source("x-sonosapi-hls-static:abc", ""), Source::Radio);
+        assert_eq!(source("x-sonosapi-stream:s1", ""), Source::Radio);
+        assert_eq!(source("x-rincon-queue:RINCON_1#0", ""), Source::Queue);
+    }
+
+    #[test]
+    fn a_room_says_what_it_is_made_of() {
+        let room = |models: &[&str]| Room {
+            uuid: "r".into(),
+            name: "Salon".into(),
+            ip: String::new(),
+            speakers: models.len(),
+            models: models.iter().map(|m| (*m).to_string()).collect(),
+            volume: 0,
+            mute: false,
+            battery: None,
+        };
+        assert_eq!(room(&["Era 100", "Era 100"]).makeup(), "2 × Era 100");
+        assert_eq!(room(&["Beam", "Sub Mini"]).makeup(), "Beam + Sub Mini");
+        assert_eq!(
+            room(&["Arc", "Sub", "One SL", "One SL"]).makeup(),
+            "Arc + Sub + 2 × One SL"
+        );
+        assert_eq!(room(&[]).makeup(), "");
+    }
+
+    fn one_group() -> Model {
+        let room = Room {
+            uuid: "g".into(),
+            name: "Bureau".into(),
+            ip: "10.0.0.2".into(),
+            speakers: 1,
+            models: Vec::new(),
+            volume: 20,
+            mute: false,
+            battery: None,
+        };
+        let mut model = Model::default();
+        let mut group = Group::alone(room);
+        group.playback = Playback::Paused;
+        group.now.title = "Avant".into();
+        group.now.uri = "x-file-cifs://avant".into();
+        group.now.address = "x-file-cifs://avant".into();
+        model.groups.push(group);
+        model
+    }
+
+    #[test]
+    fn out_of_reach_players_take_no_command_but_the_history_still_does() {
+        let mut model = one_group();
+        model.set_live(false);
+        assert!(!model.live());
+        assert!(!model.accepts(&Command::Play("g".into())));
+        assert!(!model.accepts(&Command::Volume("g".into(), 10)));
+        assert!(model.accepts(&Command::ClearHistory(false)));
+        assert!(model.accepts(&Command::Refresh));
+        let since = model.offline;
+        // Still out of reach: it keeps the time it went.
+        model.set_live(false);
+        assert_eq!(model.offline, since);
+        model.set_live(true);
+        assert!(model.accepts(&Command::Play("g".into())));
+    }
+
+    #[test]
+    fn a_reading_with_no_answer_did_not_reach_the_player() {
+        assert!(!Reading::default().reached());
+        let reading = Reading {
+            state: Some("PLAYING".into()),
+            ..Reading::default()
+        };
+        assert!(reading.reached());
+    }
+
+    #[test]
+    fn a_click_shows_at_once() {
+        let mut model = one_group();
+        predict(&mut model, &Command::Play("g".into()));
+        assert_eq!(model.groups[0].playback, Playback::Playing);
+        assert!(model.held("state:g"));
+        predict(&mut model, &Command::Pause("g".into()));
+        assert_eq!(model.groups[0].playback, Playback::Paused);
+    }
+
+    #[test]
+    fn a_chosen_item_shows_until_the_players_play_it() {
+        let mut model = one_group();
+        let item = Item {
+            title: "Après".into(),
+            artist: "Quelqu'un".into(),
+            art: Some("https://art".into()),
+            uri: "x-sonosapi-stream:apres".into(),
+            ..Item::default()
+        };
+        predict(&mut model, &Command::PlayItem("g".into(), item));
+        assert!(model.waiting(&model.groups[0]));
+        assert_eq!(
+            pending_key(&Command::Next("g".into())).as_deref(),
+            Some("track:g")
+        );
+
+        let mut shown = model.clone();
+        shown.preview();
+        let now = &shown.groups[0].now;
+        assert_eq!(now.title, "Après");
+        assert_eq!(now.subtitle, "Quelqu'un");
+        assert_eq!(now.art.as_deref(), Some("https://art"));
+        // What plays for real is untouched: history and favourites read it.
+        assert_eq!(now.address, "x-file-cifs://avant");
+        assert_eq!(model.groups[0].now.title, "Avant");
+    }
+
+    #[test]
+    fn only_a_reading_after_the_player_took_the_order_confirms_it() {
+        let asked = Instant::now();
+        let mut pending = Pending {
+            asked,
+            done: None,
+            preview: None,
+            before: "avant".into(),
+        };
+        let later = asked + Duration::from_millis(300);
+        // Not accepted yet.
+        assert!(!confirms(&pending, later, "après"));
+        pending.done = Some(later);
+        // Read before the player accepted: stale.
+        assert!(!confirms(&pending, asked, "après"));
+        // Read after, with another track: confirmed.
+        assert!(confirms(
+            &pending,
+            later + Duration::from_millis(10),
+            "après"
+        ));
+        // The same track again: only once the player had time to change.
+        assert!(!confirms(
+            &pending,
+            later + Duration::from_millis(10),
+            "avant"
+        ));
+        assert!(confirms(&pending, later + HOLD, "avant"));
+    }
+
+    fn room(uuid: &str, name: &str) -> Room {
+        Room {
+            uuid: uuid.into(),
+            name: name.into(),
+            ip: format!("10.0.0.{}", uuid.len()),
+            speakers: 1,
+            models: Vec::new(),
+            volume: 30,
+            mute: false,
+            battery: None,
+        }
+    }
+
+    /// Bureau leads Cuisine and plays "Avant"; Salon stands alone.
+    fn house() -> Model {
+        let mut model = one_group();
+        model.groups[0].rooms.push(room("cuisine", "Cuisine"));
+        model.groups.push(Group::alone(room("salon", "Salon")));
+        model
+    }
+
+    fn rooms_of(model: &Model, id: &str) -> Vec<String> {
+        model
+            .group(id)
+            .map(|g| g.rooms.iter().map(|r| r.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_transfer_shows_the_music_in_the_room_alone() {
+        let mut model = house();
+        predict(
+            &mut model,
+            &Command::Transfer("g".into(), "salon".into(), vec!["cuisine".into()]),
+        );
+        let salon = model.group("salon").unwrap();
+        assert_eq!(salon.now.title, "Avant");
+        assert_eq!(salon.volume, 30);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon"]);
+        assert_eq!(rooms_of(&model, "g"), ["Bureau"]);
+        assert_eq!(model.group("g").unwrap().now.title, "");
+        assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
+        assert!(model.held("topology"));
+    }
+
+    #[test]
+    fn a_transfer_can_keep_one_room_of_the_group() {
+        let mut model = house();
+        predict(
+            &mut model,
+            &Command::Transfer("g".into(), "cuisine".into(), vec!["cuisine".into()]),
+        );
+        assert_eq!(model.group("cuisine").unwrap().now.title, "Avant");
+        assert_eq!(rooms_of(&model, "g"), ["Bureau"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon"]);
+        assert_eq!(model.groups.len(), 3);
+    }
+
+    #[test]
+    fn a_song_read_while_loading_counts_once_it_plays() {
+        let mut group = one_group().groups.remove(0);
+        let song = |title: &str| NowPlaying {
+            title: title.into(),
+            subtitle: "System Of A Down".into(),
+            source: Source::Queue,
+            ..NowPlaying::default()
+        };
+        let mut last = None;
+        let mut read = |group: &mut Group, playback, title: &str| {
+            group.playback = playback;
+            let now = song(title);
+            let heard = listen(&mut last, group, &now, "u", "", 0);
+            group.now = now;
+            heard.into_iter().map(|e| e.title).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(&mut group, Playback::Playing, "Lonely Day"),
+            ["Lonely Day"]
+        );
+        // Next: the player shows the new song before it plays it.
+        assert!(read(&mut group, Playback::Loading, "Attack").is_empty());
+        assert_eq!(read(&mut group, Playback::Playing, "Attack"), ["Attack"]);
+        assert!(read(&mut group, Playback::Playing, "Attack").is_empty());
+        // Paused and played again: still the same song.
+        assert!(read(&mut group, Playback::Paused, "Attack").is_empty());
+        assert!(read(&mut group, Playback::Playing, "Attack").is_empty());
+    }
+
+    #[test]
+    fn a_loading_player_counts_as_playing() {
+        let mut model = one_group();
+        model.groups[0].playback = Playback::Loading;
+        assert!(model.groups[0].playback.sounds());
+        assert!(model.waiting(&model.groups[0]));
+        assert!(!Playback::Paused.sounds());
+    }
+
+    #[test]
+    fn a_favourite_shows_kept_before_the_players_list_it() {
+        let mut model = one_group();
+        let item = Item {
+            title: "FIP".into(),
+            uri: "x-sonosapi-stream:fip".into(),
+            ..Item::default()
+        };
+        predict(&mut model, &Command::AddFavorite("g".into(), item));
+        assert!(model.busy("fav"));
+        assert_eq!(model.favorites.len(), 1);
+        assert!(model.favorites[0].id.is_empty());
+
+        let mut kept = model.favorites.to_vec();
+        kept[0].id = "FV:2/12".into();
+        model.favorites = Arc::new(kept);
+        predict(
+            &mut model,
+            &Command::RemoveFavorite("g".into(), "FV:2/12".into()),
+        );
+        assert!(model.favorites.is_empty());
+    }
+
+    #[test]
+    fn queue_edits_wait_on_the_group_they_touch() {
+        let mut model = one_group();
+        predict(&mut model, &Command::RemoveTrack("g".into(), 3));
+        assert!(model.busy("queue:g"));
+        assert!(!model.busy("queue:h"));
+        assert_eq!(target(&Command::ClearQueue("g".into())), Some("g"));
+        assert_eq!(pending_key(&Command::Volume("g".into(), 3)), None);
+    }
+
+    #[test]
+    fn a_moved_track_lands_before_the_one_it_was_dropped_on() {
+        let moved = |track, before| {
+            let mut list = vec!['a', 'b', 'c', 'd'];
+            move_track(&mut list, track, before);
+            list.into_iter().collect::<String>()
+        };
+        assert_eq!(moved(3, 1), "cabd");
+        assert_eq!(moved(1, 3), "bacd");
+        assert_eq!(moved(1, 5), "bcda");
+        assert_eq!(moved(4, 2), "adbc");
+        assert_eq!(moved(2, 2), "abcd");
+        assert_eq!(moved(9, 1), "abcd");
+    }
+
+    #[test]
+    fn a_fade_starts_lowers_and_gives_the_volume_back() {
+        let fade = |last, dropped| Fade {
+            from: 30,
+            last,
+            rooms: Vec::new(),
+            dropped,
+        };
+        // Not yet in the last minutes, or not playing: nothing.
+        assert_eq!(fade_step(None, Some(600), true, 30, true), Step::Wait);
+        assert_eq!(fade_step(None, Some(60), false, 30, true), Step::Wait);
+        assert_eq!(fade_step(None, Some(60), true, 30, false), Step::Wait);
+        assert_eq!(fade_step(None, Some(60), true, 30, true), Step::Start);
+        // Halfway through the last two minutes: half the volume.
+        assert_eq!(
+            fade_step(Some(&fade(30, false)), Some(60), true, 30, true),
+            Step::Lower(15)
+        );
+        assert_eq!(
+            fade_step(Some(&fade(15, false)), Some(59), true, 15, true),
+            Step::Wait
+        );
+        // Stopped by the timer, timer turned off, timer put back, or
+        // fading turned off: the volumes come back.
+        assert_eq!(
+            fade_step(Some(&fade(1, false)), Some(0), false, 1, true),
+            Step::Restore
+        );
+        assert_eq!(
+            fade_step(Some(&fade(15, false)), None, true, 15, true),
+            Step::Restore
+        );
+        assert_eq!(
+            fade_step(Some(&fade(15, false)), Some(1800), true, 15, true),
+            Step::Restore
+        );
+        assert_eq!(
+            fade_step(Some(&fade(15, false)), Some(60), true, 15, false),
+            Step::Restore
+        );
+        // Turned up by hand: the fade stops and gives nothing back.
+        assert_eq!(
+            fade_step(Some(&fade(15, false)), Some(50), true, 25, true),
+            Step::Drop
+        );
+        assert_eq!(
+            fade_step(Some(&fade(15, true)), Some(40), true, 25, true),
+            Step::Wait
+        );
+        assert_eq!(
+            fade_step(Some(&fade(15, true)), Some(0), false, 25, true),
+            Step::Forget
+        );
+    }
+
+    #[test]
+    fn a_fade_goes_down_with_the_time_left() {
+        assert_eq!(faded(30, 500), 30);
+        assert_eq!(faded(30, FADE), 30);
+        assert_eq!(faded(30, 60), 15);
+        assert_eq!(faded(30, 1), 1);
+        assert_eq!(faded(30, 0), 0);
+    }
+
+    #[test]
+    fn play_modes_round_trip() {
+        for shuffle in [false, true] {
+            for repeat in [Repeat::Off, Repeat::All, Repeat::One] {
+                assert_eq!(
+                    parse_play_mode(play_mode(shuffle, repeat)),
+                    (shuffle, repeat)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_keeps_the_last_volume_per_room() {
+        let batch = vec![
+            Command::Volume("a".into(), 10),
+            Command::Volume("b".into(), 20),
+            Command::Volume("a".into(), 12),
+            Command::Next("g".into()),
+        ];
+        let kept = coalesce(batch);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(
+            coalesce(vec![
+                Command::LoadAudio("a".into()),
+                Command::LoadAudio("a".into()),
+            ])
+            .len(),
+            1
+        );
+        assert!(matches!(&kept[1], Command::Volume(uuid, 12) if uuid == "a"));
+    }
+
+    #[test]
+    fn media_is_read_again_only_when_the_track_changes() {
+        assert!(track_changed(None, Some("a")));
+        assert!(track_changed(Some("a"), None));
+        assert!(track_changed(Some("b"), Some("a")));
+        assert!(!track_changed(Some("a"), Some("a")));
+    }
+
+    #[test]
+    fn radio_shows_the_station_not_the_file() {
+        let position = crate::sonos::Position {
+            uri: "aac://https://icecast.radiofrance.fr/fip-hifi.aac".into(),
+            title: "fip-hifi.aac".into(),
+            stream_content: "fip-hifi.aac".into(),
+            ..Default::default()
+        };
+        let media = Media {
+            uri: "x-sonosapi-stream:station%3aFIP?sid=585".into(),
+            title: "FIP".into(),
+            art: Some("https://www.radiofrance.fr/fip.jpg".into()),
+        };
+        let now = now_playing(&position, &media, "10.0.0.1");
+        assert_eq!(now.source, Source::Radio);
+        assert_eq!(now.title, "FIP");
+        assert!(now.subtitle.is_empty());
+        // The bare stream has no logo; the station's stands in for it.
+        assert_eq!(
+            now.art.as_deref(),
+            Some("https://www.radiofrance.fr/fip.jpg")
+        );
+        // The player's own word while it connects is no song.
+        let buffering = crate::sonos::Position {
+            stream_content: "ZPSTR_BUFFERING".into(),
+            ..position
+        };
+        assert!(
+            now_playing(&buffering, &media, "10.0.0.1")
+                .subtitle
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn services_come_from_the_track_address() {
+        assert_eq!(
+            service("x-sonos-http:track.flac?sid=31&flags=1"),
+            Some("Qobuz")
+        );
+        assert_eq!(service("x-file-cifs://nas/song.mp3"), None);
+    }
+}

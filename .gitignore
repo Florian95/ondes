@@ -1,0 +1,7 @@
+/target
+.DS_Store
+# Development captures from real speakers: personal data, never versioned.
+/shots/
+# Local tooling state.
+.omc/
+.impeccable/
