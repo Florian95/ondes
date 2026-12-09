@@ -99,6 +99,14 @@ folder. Never log a service token.
 - Work on `main`, one topic per commit, each one compiling and passing the
   checks. Keep `main` linear, no merge commits.
 - Commit and push only when asked. Never mention an AI tool as author.
+- Subject: `<type>: <gitmoji> <summary>`. `type` is one of `feat`, `fix`,
+  `docs`, `style`, `test`, `chore`, `perf`; the emoji comes from
+  [gitmoji](https://gitmoji.dev). The summary is in English, imperative,
+  lowercase, under 50 characters, without a final period, and says why.
+  Example: `fix: 🐛 keep the queue when a room leaves the group`.
+- Optional body after a blank line: one bullet per change, each starting
+  with a gitmoji.
+- Not the word `refactor`: name the change (extract, rename, simplify).
 
 ## Definition of done
 
