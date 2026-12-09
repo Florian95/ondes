@@ -295,7 +295,7 @@ kbd { min-width: 0; height: auto; padding: 3px 7px; font-size: .85em; border-rad
 /* Comparison */
 .compare { margin-top: 48px; }
 .compare table { width: 100%; border-collapse: collapse; font-size: 16px; }
-.compare th, .compare td { text-align: left; vertical-align: top; padding: 16px 20px 16px 0; border-bottom: 1px solid var(--hairline); }
+.compare th, .compare td { text-align: left; vertical-align: top; padding: 10px 20px 10px 0; border-bottom: 1px solid var(--hairline); }
 .compare thead th { font-size: 14px; font-weight: 600; color: var(--muted); padding-top: 0; }
 .compare thead th:nth-child(2) { color: var(--accent-ink); }
 .compare tbody th { font-weight: 600; width: 26%; }
@@ -303,7 +303,7 @@ kbd { min-width: 0; height: auto; padding: 3px 7px; font-size: .85em; border-rad
 .compare td:first-of-type { color: var(--fg); }
 .compare .no { color: var(--muted); }
 .compare td strong { font-weight: 600; color: var(--accent-ink); }
-.compare tr.cmp-group th { padding: 32px 0 10px; font-size: 13px; font-weight: 600; letter-spacing: .02em; color: var(--muted); border-bottom: 1px solid var(--hairline); }
+.compare tr.cmp-group th { padding: 24px 0 6px; font-size: 13px; font-weight: 600; letter-spacing: .02em; color: var(--muted); border-bottom: 1px solid var(--hairline); }
 .compare sup a { color: var(--accent-ink); text-decoration: none; font-size: 12px; padding-left: 2px; }
 .compare sup a:hover { text-decoration: underline; }
 .sources { margin: 32px 0 0; padding-left: 1.4em; color: var(--muted); font-size: 13px; display: grid; gap: 4px; }
@@ -311,7 +311,7 @@ kbd { min-width: 0; height: auto; padding: 3px 7px; font-size: .85em; border-rad
 .compare-note { margin-top: 20px; color: var(--muted); font-size: 15px; max-width: 70ch; }
 @media (max-width: 700px) {
   .compare thead { display: none; }
-  .compare tr { display: block; padding: 18px 0; border-bottom: 1px solid var(--hairline); }
+  .compare tr { display: block; padding: 12px 0; border-bottom: 1px solid var(--hairline); }
   .compare th, .compare td { display: block; width: auto; border: 0; padding: 0; }
   .compare tbody th { margin-bottom: 8px; width: auto; }
   .compare td { width: auto; }
@@ -683,13 +683,11 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
             <tr class="cmp-group"><th scope="rowgroup" colspan="3">Rooms</th></tr>
             <tr><th scope="row">Group rooms, volume, transport</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-1">1</a></sup></td></tr>
             <tr><th scope="row">Add or remove a room from a group</th><td data-label="Ondes"><strong>One switch per room</strong></td><td data-label="Sonos for Mac">In a grouping window <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Pause every room</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Rename a room</th><td data-label="Ondes"><strong>Yes</strong></td><td data-label="Sonos for Mac" class="no">No, mobile app only <sup><a href="#src-1">1</a></sup></td></tr>
             <tr><th scope="row">Battery of Move and Roam</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Scenes (rooms and volumes saved under a name)</th><td data-label="Ondes"><strong>Yes</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
             <tr class="cmp-group"><th scope="rowgroup" colspan="3">Playback</th></tr>
             <tr><th scope="row">Save the queue as a Sonos playlist</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Crossfade</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Sleep timer</th><td data-label="Ondes"><strong>Yes, with an optional fade over the last two minutes</strong></td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Stream format (codec, bit depth, sample rate, bitrate, Hi-Res)</th><td data-label="Ondes"><strong>Yes, when it is certain, radios included</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">TV audio format (Dolby Atmos, channels)</th><td data-label="Ondes"><strong>Yes</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
@@ -706,7 +704,6 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
             <tr><th scope="row">History shared between Macs</th><td data-label="Ondes"><strong>Through your iCloud Drive, if you turn it on</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
             <tr class="cmp-group"><th scope="rowgroup" colspan="3">On the Mac</th></tr>
             <tr><th scope="row">Mini player</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Keyboard shortcuts</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Media keys</th><td data-label="Ondes"><strong>Yes, and the Now Playing controls in Control Center</strong></td><td data-label="Sonos for Mac">Media keys only <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Menu bar item</th><td data-label="Ondes"><strong>Yes, with the album art</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Mac volume keys on the speakers</th><td data-label="Ondes"><strong>Yes, if you turn it on</strong></td><td data-label="Sonos for Mac">No, volume shortcuts inside the app <sup><a href="#src-2">2</a></sup></td></tr>
