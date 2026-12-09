@@ -302,6 +302,8 @@ kbd { min-width: 0; height: auto; padding: 3px 7px; font-size: .85em; border-rad
 .compare td { color: var(--muted); width: 37%; }
 .compare td:first-of-type { color: var(--fg); }
 .compare .no { color: var(--muted); }
+.compare td strong { font-weight: 600; color: var(--accent-ink); }
+.compare tr.cmp-group th { padding: 32px 0 10px; font-size: 13px; font-weight: 600; letter-spacing: .02em; color: var(--muted); border-bottom: 1px solid var(--hairline); }
 .compare sup a { color: var(--accent-ink); text-decoration: none; font-size: 12px; padding-left: 2px; }
 .compare sup a:hover { text-decoration: underline; }
 .sources { margin: 32px 0 0; padding-left: 1.4em; color: var(--muted); font-size: 13px; display: grid; gap: 4px; }
@@ -315,6 +317,7 @@ kbd { min-width: 0; height: auto; padding: 3px 7px; font-size: .85em; border-rad
   .compare td { width: auto; }
   .compare td + td { margin-top: 6px; }
   .compare td::before { content: attr(data-label); display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+  .compare tr.cmp-group { padding: 0; border-bottom: 0; }
 }
 
 /* Questions */
@@ -677,33 +680,45 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
             <tr><th scope="col">Feature</th><th scope="col">Ondes</th><th scope="col">Sonos app for Mac</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">Browse and play music services</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-1">1</a></sup></td></tr>
-            <tr><th scope="row">Search</th><td data-label="Ondes">All services at once, or one</td><td data-label="Sonos for Mac">One service at a time <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr class="cmp-group"><th scope="rowgroup" colspan="3">Rooms</th></tr>
             <tr><th scope="row">Group rooms, volume, transport</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-1">1</a></sup></td></tr>
+            <tr><th scope="row">Add or remove a room from a group</th><td data-label="Ondes"><strong>One switch per room</strong></td><td data-label="Sonos for Mac">In a grouping window <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Pause every room</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Rename a room</th><td data-label="Ondes"><strong>Yes</strong></td><td data-label="Sonos for Mac" class="no">No, mobile app only <sup><a href="#src-1">1</a></sup></td></tr>
+            <tr><th scope="row">Battery of Move and Roam</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Scenes (rooms and volumes saved under a name)</th><td data-label="Ondes"><strong>Yes</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr class="cmp-group"><th scope="rowgroup" colspan="3">Playback</th></tr>
             <tr><th scope="row">Save the queue as a Sonos playlist</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Crossfade</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Sleep timer</th><td data-label="Ondes">Yes, with an optional fade over the last two minutes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Sleep timer</th><td data-label="Ondes"><strong>Yes, with an optional fade over the last two minutes</strong></td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Stream format (codec, bit depth, sample rate, bitrate, Hi-Res)</th><td data-label="Ondes"><strong>Yes, when it is certain, radios included</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">TV audio format (Dolby Atmos, channels)</th><td data-label="Ondes"><strong>Yes</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Sound settings</th><td data-label="Ondes">Bass, treble, loudness, sub, night sound and dialog enhancement where the room has them</td><td data-label="Sonos for Mac">Bass, treble, balance, loudness, sub, surround, night sound, speech enhancement and lip sync <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Alarms</th><td data-label="Ondes" class="no">No</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">EQ per room</th><td data-label="Ondes">Bass, treble, loudness, plus sub, night sound and dialog where the room has them</td><td data-label="Sonos for Mac">Bass, treble, balance, loudness <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr class="cmp-group"><th scope="rowgroup" colspan="3">Music</th></tr>
+            <tr><th scope="row">Browse and play music services</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-1">1</a></sup></td></tr>
+            <tr><th scope="row">Search</th><td data-label="Ondes"><strong>All services at once, or one</strong></td><td data-label="Sonos for Mac">One service at a time <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Launcher</th><td data-label="Ondes"><strong>Yes, <kbd>⌘</kbd> <kbd>K</kbd></strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Share the Mac's music library with the speakers</th><td data-label="Ondes" class="no">No</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-1">1</a></sup></td></tr>
+            <tr class="cmp-group"><th scope="rowgroup" colspan="3">History</th></tr>
+            <tr><th scope="row">Listening journal, room by room, with search</th><td data-label="Ondes"><strong>Yes, with the songs radios announce</strong></td><td data-label="Sonos for Mac" class="no">No, recent searches only <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Stats (top artists, radios and rooms, listening moments)</th><td data-label="Ondes"><strong>Over 7 days, 30 days, a year or all time</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">History shared between Macs</th><td data-label="Ondes"><strong>Through your iCloud Drive, if you turn it on</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr class="cmp-group"><th scope="rowgroup" colspan="3">On the Mac</th></tr>
             <tr><th scope="row">Mini player</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
             <tr><th scope="row">Keyboard shortcuts</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Media keys</th><td data-label="Ondes">Yes, and the Now Playing controls in Control Center</td><td data-label="Sonos for Mac">Media keys only <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Menu bar item</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Mac volume keys on the speakers</th><td data-label="Ondes">Yes, if you turn it on</td><td data-label="Sonos for Mac">No, volume shortcuts inside the app <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Launcher</th><td data-label="Ondes">Yes, <kbd>⌘</kbd> <kbd>K</kbd></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Listening history and stats</th><td data-label="Ondes">Yes, kept on the Mac</td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Scenes (rooms and volumes saved under a name)</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
-            <tr><th scope="row">Rename a room</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac" class="no">No, mobile app only <sup><a href="#src-1">1</a></sup></td></tr>
-            <tr><th scope="row">Share the Mac's music library with the speakers</th><td data-label="Ondes" class="no">No</td><td data-label="Sonos for Mac">Yes <sup><a href="#src-1">1</a></sup></td></tr>
+            <tr><th scope="row">Media keys</th><td data-label="Ondes"><strong>Yes, and the Now Playing controls in Control Center</strong></td><td data-label="Sonos for Mac">Media keys only <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Menu bar item</th><td data-label="Ondes"><strong>Yes, with the album art</strong></td><td data-label="Sonos for Mac" class="no">No <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr><th scope="row">Mac volume keys on the speakers</th><td data-label="Ondes"><strong>Yes, if you turn it on</strong></td><td data-label="Sonos for Mac">No, volume shortcuts inside the app <sup><a href="#src-2">2</a></sup></td></tr>
+            <tr class="cmp-group"><th scope="rowgroup" colspan="3">System</th></tr>
             <tr><th scope="row">Set up speakers, add products, stereo pairs</th><td data-label="Ondes" class="no">No</td><td data-label="Sonos for Mac" class="no">No, mobile app only <sup><a href="#src-1">1</a></sup></td></tr>
-            <tr><th scope="row">Open source</th><td data-label="Ondes">Yes</td><td data-label="Sonos for Mac" class="no">No</td></tr>
+            <tr><th scope="row">Open source</th><td data-label="Ondes"><strong>Yes, MIT license</strong></td><td data-label="Sonos for Mac" class="no">No</td></tr>
           </tbody>
         </table>
-        <p class="compare-note">Sonos facts checked on December 9, 2026, in Sonos's support page and in the Sonos app for Mac, version 17.2.5.</p>
+        <p class="compare-note">In bold, what Ondes does better. Sonos facts checked on December 9, 2026, in Sonos's support page and in the Sonos app for Mac, version 17.2.5.</p>
         <ol class="sources">
           <li id="src-1"><a href="https://support.sonos.com/en/article/supported-features-in-the-sonos-desktop-app">support.sonos.com/en/article/supported-features-in-the-sonos-desktop-app</a></li>
-          <li id="src-2">The Sonos app for Mac 17.2.5: its windows, menus, settings and keyboard shortcuts list</li>
+          <li id="src-2">The Sonos app for Mac 17.2.5: its windows, menus, settings, keyboard shortcuts list and interface texts</li>
         </ol>
       </div>
     </div>
