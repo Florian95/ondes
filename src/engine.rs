@@ -1518,7 +1518,25 @@ impl Worker {
             }
             Command::Join(uuid, coordinator) => {
                 self.regroup_soon();
-                self.client.join(&ip(self, &uuid)?, &coordinator)?;
+                let address = ip(self, &uuid)?;
+                // A player sometimes declines a join (code 1001) and takes
+                // it a moment later.
+                if let Err(error) = self.client.join(&address, &coordinator) {
+                    if !crate::sonos::refused(&error) {
+                        return Err(error);
+                    }
+                    log::info!("{error}");
+                    std::thread::sleep(Duration::from_millis(600));
+                    self.client.join(&address, &coordinator).map_err(|e| {
+                        step_refused(
+                            e,
+                            l(
+                                "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
+                                "Sonos did not add the room to the group. Try again in a moment.",
+                            ),
+                        )
+                    })?;
+                }
             }
             Command::Leave(uuid) => {
                 self.regroup_soon();
