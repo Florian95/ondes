@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::{self, Playing};
 use crate::history::{self, Store};
 use crate::i18n::{Lang, l};
-use crate::sonos::{Client, Item, Media, Member, Position, discover};
+use crate::sonos::{Client, Item, Media, Member, Position, TopologyGroup, discover};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Playback {
@@ -258,6 +258,9 @@ pub struct Model {
     /// Actions asked and not yet confirmed by the players, by key
     /// (`track:<group>`, `queue:<group>`, `fav`).
     pub pending: HashMap<String, Pending>,
+    /// Rooms just moved, by UUID: the group each was sent to, and when.
+    /// A topology read that does not show them there yet is not applied.
+    pub moves: HashMap<String, (String, Instant)>,
     /// Since when no player answers (the Wi-Fi off, another network):
     /// what they show is old, and nothing can be sent to them.
     pub offline: Option<Instant>,
@@ -294,6 +297,7 @@ impl Default for Model {
             sharing: None,
             holds: HashMap::new(),
             pending: HashMap::new(),
+            moves: HashMap::new(),
             offline: None,
         }
     }
@@ -984,8 +988,16 @@ impl Worker {
             }
         }
         let models = &self.models;
+        let mut applied = false;
         self.with_model(|model| {
             model.set_live(true);
+            // Checked once read: a click during the read predicted a newer
+            // topology than the one that comes back.
+            if model.held("topology") || behind(&topology, &model.moves) {
+                return;
+            }
+            model.moves.clear();
+            applied = true;
             let old: HashMap<String, Room> =
                 model.rooms().map(|r| (r.uuid.clone(), r.clone())).collect();
             let old_groups: HashMap<String, Group> =
@@ -1028,6 +1040,9 @@ impl Worker {
                 .sort_by_key(|g| g.coordinator().name.to_lowercase());
             model.status = Status::Ready;
         });
+        if !applied {
+            self.regroup_soon();
+        }
     }
 
     /// The groups whose state or settings are due for a read: the one on
@@ -1305,6 +1320,9 @@ impl Worker {
                         }
                     }
                     m.holds.remove("topology");
+                    if let Some(target) = &target {
+                        m.moves.remove(target);
+                    }
                     // A setting the player refused: the panel reads the
                     // room's settings again.
                     if let Some(uuid) = &edited {
@@ -1873,6 +1891,10 @@ fn edit_audio(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Audio)) {
 /// players confirm it.
 fn move_room(model: &mut Model, uuid: &str, into: Option<&str>) {
     model.hold("topology".to_string());
+    model.moves.insert(
+        uuid.to_string(),
+        (into.unwrap_or(uuid).to_string(), Instant::now()),
+    );
     let Some(room) = model.rooms().find(|r| r.uuid == uuid).cloned() else {
         return;
     };
@@ -1884,6 +1906,18 @@ fn move_room(model: &mut Model, uuid: &str, into: Option<&str>) {
         Some(group) => group.rooms.push(room),
         None => model.groups.push(Group::alone(room)),
     }
+}
+
+/// Whether a topology read still shows a room just moved outside the
+/// group it was sent to: the players have not caught up with it yet.
+fn behind(topology: &[TopologyGroup], moves: &HashMap<String, (String, Instant)>) -> bool {
+    moves.iter().any(|(uuid, (into, at))| {
+        at.elapsed() < PENDING_LIMIT
+            && !topology.iter().any(|g| {
+                g.members.first().is_some_and(|c| c.uuid == *into)
+                    && g.members.iter().any(|m| m.uuid == *uuid)
+            })
+    })
 }
 
 /// What plays in a group shows in the room it moves to, alone; the
@@ -2396,6 +2430,49 @@ mod tests {
         predict(&mut model, &Command::Leave("cuisine".into()));
         assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
         assert_eq!(names(&model), ["Bureau", "Cuisine", "Salon"]);
+    }
+
+    /// A topology read: each group's room UUIDs, its coordinator first.
+    fn topology(groups: &[&[&str]]) -> Vec<TopologyGroup> {
+        groups
+            .iter()
+            .map(|uuids| TopologyGroup {
+                members: uuids
+                    .iter()
+                    .map(|uuid| Member {
+                        uuid: (*uuid).into(),
+                        name: (*uuid).into(),
+                        ip: String::new(),
+                        invisible: false,
+                        speakers: 1,
+                        players: Vec::new(),
+                        battery: None,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_topology_read_before_the_players_regrouped_is_not_shown() {
+        let mut model = house();
+        predict(&mut model, &Command::Leave("cuisine".into()));
+        predict(&mut model, &Command::Join("salon".into(), "g".into()));
+        let before = topology(&[&["g", "cuisine"], &["salon"]]);
+        assert!(behind(&before, &model.moves));
+        let halfway = topology(&[&["g", "cuisine", "salon"]]);
+        assert!(behind(&halfway, &model.moves));
+        let after = topology(&[&["g", "salon"], &["cuisine"]]);
+        assert!(!behind(&after, &model.moves));
+    }
+
+    #[test]
+    fn a_room_that_never_moves_stops_holding_the_topology() {
+        let mut model = house();
+        predict(&mut model, &Command::Leave("cuisine".into()));
+        model.moves.get_mut("cuisine").unwrap().1 = Instant::now() - PENDING_LIMIT;
+        let before = topology(&[&["g", "cuisine"], &["salon"]]);
+        assert!(!behind(&before, &model.moves));
     }
 
     #[test]
