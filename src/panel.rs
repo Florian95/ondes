@@ -668,8 +668,10 @@ fn members(app: &mut App, ui: &mut Ui, group: &Group) {
         }
         let mut inside = group.rooms.iter().any(|r| r.uuid == room.uuid);
         let coordinator = room.uuid == group.id;
+        // One move at a time per room: the switch waits for the players.
+        let moving = app.model.moving(&room.uuid);
         let rect = row(ui, |ui| {
-            ui.add_enabled_ui(!coordinator, |ui| {
+            ui.add_enabled_ui(!coordinator && !moving, |ui| {
                 let makeup = [
                     room.makeup(),
                     room.battery

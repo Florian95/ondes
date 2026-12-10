@@ -517,6 +517,7 @@ pub fn respond(model: &mut Model, command: &Command) {
             model.pending.remove(&format!("track:{id}"));
         }
         Command::Join(room, target) => {
+            model.moves.remove(room);
             if let Some(moved) = take_room(model, room)
                 && let Some(group) = model.groups.iter_mut().find(|g| &g.id == target)
             {
@@ -524,6 +525,7 @@ pub fn respond(model: &mut Model, command: &Command) {
             }
         }
         Command::Leave(room) => {
+            model.moves.remove(room);
             if let Some(moved) = take_room(model, room) {
                 model.groups.push(Group::alone(moved));
             }
@@ -600,7 +602,12 @@ mod tests {
         respond(&mut model, &Command::Leave(kitchen.clone()));
         assert_eq!(model.groups[0].rooms.len(), 1);
         assert!(model.groups.iter().any(|g| g.id == kitchen));
+        // As the window marks it when the switch is clicked.
+        model
+            .moves
+            .insert(kitchen.clone(), (living.clone(), std::time::Instant::now()));
         respond(&mut model, &Command::Join(kitchen.clone(), living.clone()));
+        assert!(!model.moving(&kitchen));
         assert_eq!(model.group(&living).map(|g| g.rooms.len()), Some(2));
         assert!(!model.groups.iter().any(|g| g.id == kitchen));
     }

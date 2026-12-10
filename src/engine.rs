@@ -355,6 +355,14 @@ impl Model {
             .is_some_and(|p| p.asked.elapsed() < PENDING_LIMIT)
     }
 
+    /// Whether a room was just moved and the players have not shown it
+    /// in its new group yet.
+    pub fn moving(&self, room: &str) -> bool {
+        self.moves
+            .get(room)
+            .is_some_and(|(_, at)| at.elapsed() < PENDING_LIMIT)
+    }
+
     /// The track change a group waits for: next, previous, or something
     /// chosen to play.
     pub fn changing(&self, group: &str) -> Option<&Pending> {
@@ -2473,6 +2481,15 @@ mod tests {
         model.moves.get_mut("cuisine").unwrap().1 = Instant::now() - PENDING_LIMIT;
         let before = topology(&[&["g", "cuisine"], &["salon"]]);
         assert!(!behind(&before, &model.moves));
+        assert!(!model.moving("cuisine"));
+    }
+
+    #[test]
+    fn a_moved_room_waits_for_the_players_and_the_others_do_not() {
+        let mut model = house();
+        predict(&mut model, &Command::Join("salon".into(), "g".into()));
+        assert!(model.moving("salon"));
+        assert!(!model.moving("cuisine"));
     }
 
     #[test]
