@@ -661,7 +661,7 @@ fn settings(app: &mut App, ui: &mut Ui, group: &Group) {
 
 /// Who plays with whom: a switch per room of the house.
 fn members(app: &mut App, ui: &mut Ui, group: &Group) {
-    let rooms: Vec<_> = app.model.rooms().cloned().collect();
+    let rooms: Vec<_> = app.model.rooms_by_name().into_iter().cloned().collect();
     for (index, room) in rooms.iter().enumerate() {
         if index > 0 {
             divider(ui);

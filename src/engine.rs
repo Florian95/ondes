@@ -327,6 +327,13 @@ impl Model {
         self.groups.iter().flat_map(|g| g.rooms.iter())
     }
 
+    /// Every room by name, in an order that grouping does not change.
+    pub fn rooms_by_name(&self) -> Vec<&Room> {
+        let mut rooms: Vec<&Room> = self.rooms().collect();
+        rooms.sort_by_cached_key(|r| (r.name.to_lowercase(), r.uuid.clone()));
+        rooms
+    }
+
     fn held(&self, key: &str) -> bool {
         self.holds
             .get(key)
@@ -2369,6 +2376,26 @@ mod tests {
         assert_eq!(model.group("g").unwrap().now.title, "");
         assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
         assert!(model.held("topology"));
+    }
+
+    fn names(model: &Model) -> Vec<String> {
+        model
+            .rooms_by_name()
+            .iter()
+            .map(|r| r.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_rooms_keep_their_order_when_one_joins_or_leaves() {
+        let mut model = house();
+        assert_eq!(names(&model), ["Bureau", "Cuisine", "Salon"]);
+        predict(&mut model, &Command::Join("salon".into(), "g".into()));
+        assert_eq!(rooms_of(&model, "g"), ["Bureau", "Cuisine", "Salon"]);
+        assert_eq!(names(&model), ["Bureau", "Cuisine", "Salon"]);
+        predict(&mut model, &Command::Leave("cuisine".into()));
+        assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
+        assert_eq!(names(&model), ["Bureau", "Cuisine", "Salon"]);
     }
 
     #[test]
