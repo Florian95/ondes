@@ -1075,7 +1075,6 @@ fn tone(
     let response = child.add(
         Slider::new(&mut level, *range.start() as f32..=*range.end() as f32)
             .step(1.0)
-            .stops(vec![0.0])
             .label(name.to_string()),
     );
     if response.changed() {
