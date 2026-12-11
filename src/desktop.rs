@@ -68,37 +68,42 @@ fn fixed_labels() -> [(&'static str, &'static str); 7] {
 static COVER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 impl Desktop {
-    /// Starts both on the main thread, as macOS wants.
+    /// Starts both on the main thread, as macOS wants. Linux gets the
+    /// media keys through MPRIS, and no tray item.
     pub fn start(ctx: &egui::Context) -> Self {
         let wake = ctx.clone();
         let controls = media::NowPlaying::start(media::App::new("ondes", "Ondes"), move || {
             wake.request_repaint();
         });
         let wake = ctx.clone();
-        let tray = Tray::spawn(
-            Config {
-                id: "ondes",
-                title: "Ondes".into(),
-                icon: tray_icon,
-                template_icon: Some(tray_icon),
-                themed_icon: false,
-                menu: vec![
-                    MenuItem::action("status", searching()).enabled(false),
-                    MenuItem::Separator,
-                    MenuItem::action("play-pause", play_label()),
-                    MenuItem::action("next", fixed_labels()[0].1),
-                    MenuItem::action("louder", fixed_labels()[1].1),
-                    MenuItem::action("quieter", fixed_labels()[2].1),
-                    MenuItem::Separator,
-                    MenuItem::action("pause-all", fixed_labels()[3].1),
-                    MenuItem::Separator,
-                    MenuItem::action("mini", fixed_labels()[4].1),
-                    MenuItem::action("show", fixed_labels()[5].1),
-                    MenuItem::action("quit", fixed_labels()[6].1),
-                ],
-            },
-            move || wake.request_repaint(),
-        );
+        let tray = cfg!(target_os = "macos")
+            .then(|| {
+                Tray::spawn(
+                    Config {
+                        id: "ondes",
+                        title: "Ondes".into(),
+                        icon: tray_icon,
+                        template_icon: Some(tray_icon),
+                        themed_icon: false,
+                        menu: vec![
+                            MenuItem::action("status", searching()).enabled(false),
+                            MenuItem::Separator,
+                            MenuItem::action("play-pause", play_label()),
+                            MenuItem::action("next", fixed_labels()[0].1),
+                            MenuItem::action("louder", fixed_labels()[1].1),
+                            MenuItem::action("quieter", fixed_labels()[2].1),
+                            MenuItem::Separator,
+                            MenuItem::action("pause-all", fixed_labels()[3].1),
+                            MenuItem::Separator,
+                            MenuItem::action("mini", fixed_labels()[4].1),
+                            MenuItem::action("show", fixed_labels()[5].1),
+                            MenuItem::action("quit", fixed_labels()[6].1),
+                        ],
+                    },
+                    move || wake.request_repaint(),
+                )
+            })
+            .flatten();
         Self {
             controls,
             tray,
@@ -301,6 +306,7 @@ impl Desktop {
 /// The small windows (the mini player, the volume bubble) have no
 /// title bar: they draw their own buttons. If macOS ever gives one of
 /// them the window buttons anyway, they go, and the log says when.
+#[cfg(target_os = "macos")]
 pub fn keep_buttonless() {
     use objc2_app_kit::{NSApplication, NSWindowButton};
     use std::sync::atomic::{AtomicBool, Ordering};

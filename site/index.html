@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ondes, a Sonos remote for the Mac</title>
-<meta name="description" content="Ondes is an open source macOS app for Sonos speakers: play music, group rooms, set each volume, search your music services and keep a listening history. Written in Rust.">
+<title>Ondes, a Sonos remote for the Mac and Linux</title>
+<meta name="description" content="Ondes is an open source app for Sonos speakers, on macOS and Linux: play music, group rooms, set each volume, search your music services and keep a listening history. Written in Rust.">
 <meta name="color-scheme" content="light dark">
 <link rel="canonical" href="https://florian95.github.io/ondes/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://florian95.github.io/ondes/">
-<meta property="og:title" content="Ondes, a Sonos remote for the Mac">
-<meta property="og:description" content="A native macOS app for Sonos speakers: play music, group rooms, set each volume, search your music services and keep a listening history.">
+<meta property="og:title" content="Ondes, a Sonos remote for the Mac and Linux">
+<meta property="og:description" content="A native app for Sonos speakers, on macOS and Linux: play music, group rooms, set each volume, search your music services and keep a listening history.">
 <meta property="og:image" content="https://florian95.github.io/ondes/img/lecture-light.webp">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="img/icon.svg" type="image/svg+xml">
@@ -382,7 +382,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
       <a href="#rooms">Rooms</a>
       <a href="#playing">Playback</a>
       <a href="#search">Search</a>
-      <a href="#mac">On the Mac</a>
+      <a href="#desktop">On the desktop</a>
       <a href="#history">History</a>
       <a href="#compare">Compare</a>
     </nav>
@@ -392,10 +392,10 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
 
 <main>
   <div class="hero wrap">
-    <h1 class="rise" style="--i:0">Your Sonos speakers, controlled from the Mac.</h1>
-    <p class="rise" style="--i:1">Ondes plays music, groups rooms and sets each volume without your phone. It is a native macOS app, open source, written in Rust.</p>
+    <h1 class="rise" style="--i:0">Your Sonos speakers, controlled from the Mac or Linux.</h1>
+    <p class="rise" style="--i:1">Ondes plays music, groups rooms and sets each volume without your phone. It is a native app for macOS and Linux, open source, written in Rust.</p>
     <div class="actions rise" style="--i:2">
-      <a class="btn btn-primary" href="#download"><i class="ph ph-download-simple" aria-hidden="true"></i>Download for Mac</a>
+      <a class="btn btn-primary" href="#download"><i class="ph ph-download-simple" aria-hidden="true"></i>Download Ondes</a>
       <a class="btn btn-ghost" href="#rooms">See what it does</a>
     </div>
     <div class="hero-shot rise" style="--i:3">
@@ -536,7 +536,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         </article>
         <article class="cell reveal">
           <h3>Services you choose.</h3>
-          <p>Ondes starts from the services in your favorites, and you add or remove others. A service that needs it asks you to allow Ondes once, on its own web page. That access stays on the Mac and only serves search.</p>
+          <p>Ondes starts from the services in your favorites, and you add or remove others. A service that needs it asks you to allow Ondes once, on its own web page. That access stays on your computer and only serves search.</p>
         </article>
         <article class="cell span-2 reveal" style="--i:1">
           <h3>The same actions wherever a track shows.</h3>
@@ -546,11 +546,11 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
     </div>
   </section>
 
-  <section id="mac" style="padding-top:0">
+  <section id="desktop" style="padding-top:0">
     <div class="wrap">
       <div class="lead reveal">
-        <h2>It works with the Mac's own controls.</h2>
-        <p>Ondes is written in Rust with egui and the fastframe toolkit. It answers to the menu bar, the media keys and the Now Playing controls.</p>
+        <h2>It works with the desktop's own controls.</h2>
+        <p>Ondes is written in Rust with egui and the fastframe toolkit. It answers to the media keys and the system's player controls, and on the Mac to the menu bar too.</p>
       </div>
       <div class="bento">
         <article class="cell sunken c-mini reveal">
@@ -573,12 +573,12 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
           </div>
         </article>
         <article class="cell reveal">
-          <h3>A menu bar item.</h3>
+          <h3>A menu bar item on the Mac.</h3>
           <p>It controls the group on screen with the window closed: play, next track, volume, pause every room, the mini player. While music plays, the icon becomes the album art, unless you turn that off.</p>
         </article>
         <article class="cell reveal" style="--i:1">
           <h3>Media keys and Now Playing.</h3>
-          <p>The keyboard's play and skip keys, and the Now Playing controls in Control Center, drive the group on screen like any music app.</p>
+          <p>The keyboard's play and skip keys drive the group on screen like any music app, and so do the Now Playing controls in Control Center on the Mac, or the desktop's player controls on Linux, through MPRIS.</p>
         </article>
         <article class="cell reveal" style="--i:2">
           <h3>When the speakers stop answering.</h3>
@@ -589,7 +589,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
       <div class="split" style="margin-top:96px">
         <div class="lead reveal">
           <h2>A shortcut for every view.</h2>
-          <p>Every view and most actions have a shortcut. The Settings view sets the theme (system, light or dark), the language (system, English or French), the album art in the menu bar, the volume keys, the codec check for radios, and how long the history stays.</p>
+          <p>Every view and most actions have a shortcut. The Settings view sets the theme (system, light or dark), the language (system, English or French), the album art in the menu bar, the volume keys, the codec check for radios, and how long the history stays. On Linux, Ctrl takes the place of ⌘ and Alt of ⌥, and Ctrl W quits.</p>
           <dl class="shortcuts" style="margin-top:32px">
             <div><dt><kbd>⌘</kbd> <kbd>K</kbd></dt><dd>Launcher</dd></div>
             <div><dt><kbd>⌘</kbd> <kbd>1</kbd> to <kbd>5</kbd></dt><dd>Now playing, Explore, History, Services, Settings</dd></div>
@@ -599,7 +599,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
             <div><dt><kbd>⌘</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Group volume</dd></div>
             <div><dt><kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>S</kbd></dt><dd>Show or hide the side panel</dd></div>
             <div><dt><kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>M</kbd></dt><dd>Mini player</dd></div>
-            <div><dt><kbd>⌘</kbd> <kbd>W</kbd></dt><dd>Hide the window, Ondes stays in the menu bar</dd></div>
+            <div><dt><kbd>⌘</kbd> <kbd>W</kbd></dt><dd>Hide the window, Ondes stays in the menu bar (quits on Linux)</dd></div>
           </dl>
         </div>
         <div class="reveal" style="--i:1">
@@ -659,7 +659,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         <div class="group reveal" style="--i:2">
           <h3>Storage</h3>
           <dl>
-            <div><dt>On your Mac</dt><dd>Kept for a week, a month, 3 months, a year or always, as you choose.</dd></div>
+            <div><dt>On your computer</dt><dd>Kept for a week, a month, 3 months, a year or always, as you choose.</dd></div>
             <div><dt>Between your Macs</dt><dd>Off by default. Through iCloud Drive, a listen noted by two Macs counts once.</dd></div>
             <div><dt>Clearing</dt><dd>On this Mac only, or on every Mac that shares the history.</dd></div>
           </dl>
@@ -709,6 +709,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
             <tr><th scope="row">Mac volume keys on the speakers</th><td data-label="Ondes"><strong>Yes, if you turn it on</strong></td><td data-label="Sonos for Mac">No, volume shortcuts inside the app <sup><a href="#src-2">2</a></sup></td></tr>
             <tr class="cmp-group"><th scope="rowgroup" colspan="3">System</th></tr>
             <tr><th scope="row">Set up speakers, add products, stereo pairs</th><td data-label="Ondes" class="no">No</td><td data-label="Sonos for Mac" class="no">No, mobile app only <sup><a href="#src-1">1</a></sup></td></tr>
+            <tr><th scope="row">Runs on Linux</th><td data-label="Ondes"><strong>Yes, X11 or Wayland</strong></td><td data-label="Sonos for Mac" class="no">No, macOS and Windows only <sup><a href="#src-1">1</a></sup></td></tr>
             <tr><th scope="row">Open source</th><td data-label="Ondes"><strong>Yes, MIT license</strong></td><td data-label="Sonos for Mac" class="no">No</td></tr>
           </tbody>
         </table>
@@ -735,19 +736,19 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         </details>
         <details>
           <summary>Which music services work?<i class="ph ph-plus" aria-hidden="true"></i></summary>
-          <p>The ones linked to your Sonos system. The Sonos app does not share its access with other apps, so some services ask you to allow Ondes once, on their own page. That access stays on the Mac and is only used to search. Playback always goes through the account linked to your speakers.</p>
+          <p>The ones linked to your Sonos system. The Sonos app does not share its access with other apps, so some services ask you to allow Ondes once, on their own page. That access stays on your computer and is only used to search. Playback always goes through the account linked to your speakers.</p>
         </details>
         <details>
           <summary>Where does my data go?<i class="ph ph-plus" aria-hidden="true"></i></summary>
-          <p>Ondes talks to the speakers on your local network, and to the music services to search and browse. The history stays in a folder on your Mac, or in your iCloud Drive if you share it between Macs.</p>
+          <p>Ondes talks to the speakers on your local network, and to the music services to search and browse. The history stays in a folder on your computer, or in your iCloud Drive if you share it between Macs.</p>
         </details>
         <details>
-          <summary>Which Mac do I need?<i class="ph ph-plus" aria-hidden="true"></i></summary>
-          <p>macOS 12 or later, on the same network as the speakers.</p>
+          <summary>Which computer do I need?<i class="ph ph-plus" aria-hidden="true"></i></summary>
+          <p>A Mac with macOS 12 or later, or a 64-bit Intel or AMD PC with Linux (glibc 2.35 or later, as in Ubuntu 22.04 and Debian 12) and an X11 or Wayland desktop. Either way, on the same network as the speakers.</p>
         </details>
         <details>
           <summary>Which languages does it speak?<i class="ph ph-plus" aria-hidden="true"></i></summary>
-          <p>English and French. Ondes follows the language of macOS, and Settings lets you pick one.</p>
+          <p>English and French. Ondes follows the language of the system, and Settings lets you pick one.</p>
         </details>
       </div>
     </div>
@@ -757,8 +758,9 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
     <div class="end-card reveal">
       <img src="img/icon.svg" alt="" width="88" height="88">
       <div>
-        <h2>Ondes for Mac</h2>
+        <h2>Ondes for Mac and Linux</h2>
         <p>Version 1.0.0, for macOS 12 or later, on Apple silicon and Intel Macs. Open the disk image and drag Ondes to Applications. It is signed and notarized by Apple.</p>
+        <p>On Linux, for 64-bit Intel and AMD PCs with glibc 2.35 or later: extract the archive and run <code>./ondes</code>. The Linux build has no menu bar item, no volume keys and no history sharing, and closing the window quits Ondes. The media keys go through MPRIS.</p>
         <div class="actions">
           <a class="btn btn-primary" href="https://github.com/Florian95/ondes/releases/latest"><i class="ph ph-download-simple" aria-hidden="true"></i>Download Ondes</a>
           <a class="btn btn-ghost" href="https://github.com/Florian95/ondes"><i class="ph ph-github-logo" aria-hidden="true"></i>Source on GitHub</a>
@@ -770,7 +772,7 @@ cd ondes
 cargo build --release
 sh packaging/bundle.sh
 open target/release/Ondes.app</code></pre>
-        <p>The script wraps the binary in <code>target/release/Ondes.app</code> and signs it ad hoc for this Mac. macOS asks once for access to the local network.</p>
+        <p>The script wraps the binary in <code>target/release/Ondes.app</code> and signs it ad hoc for this Mac. macOS asks once for access to the local network. On Linux, run <code>./target/release/ondes</code> after <code>cargo build --release</code>.</p>
         <p style="margin-top:24px;font-size:15px">MIT license.</p>
       </div>
     </div>

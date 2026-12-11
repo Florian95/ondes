@@ -69,13 +69,26 @@ impl Choice {
 
 /// The Mac's language: French when the first language it prefers is a
 /// French one, English for any other.
+#[cfg(target_os = "macos")]
 pub fn system() -> Lang {
     let languages = objc2_foundation::NSLocale::preferredLanguages();
     let first = languages.firstObject().map(|l| l.to_string());
     from_tag(first.as_deref().unwrap_or("en"))
 }
 
-/// A language tag as macOS gives it ("fr-FR", "en-GB", "de").
+/// The session's language, from the locale variables in the order the C
+/// library reads them.
+#[cfg(not(target_os = "macos"))]
+pub fn system() -> Lang {
+    let first = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty());
+    from_tag(first.as_deref().and_then(|v| v.to_str()).unwrap_or("en"))
+}
+
+/// A language tag as macOS ("fr-FR", "de") or a locale variable
+/// ("fr_FR.UTF-8") gives it.
 fn from_tag(tag: &str) -> Lang {
     if tag.to_ascii_lowercase().starts_with("fr") {
         Lang::Fr
@@ -92,6 +105,7 @@ mod tests {
     fn french_tags_are_french_and_the_rest_english() {
         assert_eq!(from_tag("fr-FR"), Lang::Fr);
         assert_eq!(from_tag("fr-CA"), Lang::Fr);
+        assert_eq!(from_tag("fr_FR.UTF-8"), Lang::Fr);
         assert_eq!(from_tag("en-GB"), Lang::En);
         assert_eq!(from_tag("de-DE"), Lang::En);
     }

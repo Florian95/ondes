@@ -25,6 +25,7 @@ mod smapi;
 mod sonos;
 mod stats;
 mod volume_bubble;
+#[cfg(target_os = "macos")]
 mod volume_keys;
 mod widgets;
 

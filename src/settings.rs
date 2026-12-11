@@ -29,7 +29,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.set_max_width(COLUMN.min(ui.available_width()));
             card(ui, l("Apparence", "Appearance"), |ui| appearance(app, ui));
-            card(ui, l("Enceintes", "Speakers"), |ui| speakers(app, ui));
+            card(ui, l("Enceintes", "Speakers"), |ui| {
+                #[cfg(target_os = "macos")]
+                volume_keys(app, ui);
+                stream_quality(ui);
+            });
             card(ui, l("Historique", "History"), |ui| history(app, ui));
             ui.add_space(24.0);
         });
@@ -119,21 +123,24 @@ fn appearance(app: &mut App, ui: &mut Ui) {
         }
     });
     divider(ui);
-    SettingItem::new(l(
-        "Pochette dans la barre des menus",
-        "Cover in the menu bar",
-    ))
-    .description(l(
-        "Remplace l'icône d'Ondes quand le groupe affiché joue.",
-        "Replaces the Ondes icon while the group on screen plays.",
-    ))
-    .show(ui, |ui| {
-        let mut cover = App::menu_cover(ui.ctx());
-        if toggle(ui, &mut cover) {
-            App::set_menu_cover(ui.ctx(), cover);
-        }
-    });
-    divider(ui);
+    // Linux has no menu bar item.
+    if cfg!(target_os = "macos") {
+        SettingItem::new(l(
+            "Pochette dans la barre des menus",
+            "Cover in the menu bar",
+        ))
+        .description(l(
+            "Remplace l'icône d'Ondes quand le groupe affiché joue.",
+            "Replaces the Ondes icon while the group on screen plays.",
+        ))
+        .show(ui, |ui| {
+            let mut cover = App::menu_cover(ui.ctx());
+            if toggle(ui, &mut cover) {
+                App::set_menu_cover(ui.ctx(), cover);
+            }
+        });
+        divider(ui);
+    }
     SettingItem::new(l("Teinte de la pochette", "Tint from the cover"))
         .description(l(
             "La page de lecture prend les couleurs du disque en cours.",
@@ -147,9 +154,10 @@ fn appearance(app: &mut App, ui: &mut Ui) {
         });
 }
 
-/// The keyboard's volume keys on the speakers, where macOS asks for the
-/// permission they need, and what Ondes reads of the sound.
-fn speakers(app: &mut App, ui: &mut Ui) {
+/// The keyboard's volume keys on the speakers, and where macOS asks for
+/// the permission they need.
+#[cfg(target_os = "macos")]
+fn volume_keys(app: &mut App, ui: &mut Ui) {
     use crate::volume_keys::Status;
     SettingItem::new(l("Touches de volume du Mac", "Mac volume keys"))
         .description(l(
@@ -185,6 +193,10 @@ fn speakers(app: &mut App, ui: &mut Ui) {
             .request_repaint_after(std::time::Duration::from_secs(1));
     }
     divider(ui);
+}
+
+/// What Ondes reads of the sound.
+fn stream_quality(ui: &mut Ui) {
     SettingItem::new(l(
         "Codec et débit des radios",
         "Codec and bitrate of radios",
@@ -220,8 +232,11 @@ fn history(app: &mut App, ui: &mut Ui) {
         }
     });
     divider(ui);
-    share(app, ui);
-    divider(ui);
+    #[cfg(target_os = "macos")]
+    {
+        share(app, ui);
+        divider(ui);
+    }
     let summary = crate::journal::summary(&app.model.history);
     let summary = if summary.is_empty() {
         l("Rien pour l'instant", "Nothing yet").to_string()
@@ -237,6 +252,7 @@ fn history(app: &mut App, ui: &mut Ui) {
 }
 
 /// Whether the Macs of the house see one history, through iCloud Drive.
+#[cfg(target_os = "macos")]
 fn share(app: &mut App, ui: &mut Ui) {
     let icloud = crate::history::icloud_folder().is_some();
     let mut on = App::share_history(ui.ctx()) && icloud;

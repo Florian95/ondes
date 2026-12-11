@@ -703,19 +703,21 @@ fn sign_in(shared: &Shared, id: u32) {
 }
 
 pub fn open_in_browser(url: &str) {
-    if let Err(error) = std::process::Command::new("open").arg(url).spawn() {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Err(error) = std::process::Command::new(opener).arg(url).spawn() {
         log::warn!("navigateur : {error}");
     }
 }
 
-/// A file in the app's folder, `~/Library/Application Support/Ondes`.
+/// A file in the app's folder, where eframe keeps its own:
+/// `~/Library/Application Support/Ondes` on the Mac,
+/// `~/.local/share/ondes` on Linux.
 pub fn data_file(name: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library/Application Support/Ondes")
-            .join(name),
-    )
+    Some(eframe::storage_dir("Ondes")?.join(name))
 }
 
 /// A service's name without the "(New)" Sonos gives some.

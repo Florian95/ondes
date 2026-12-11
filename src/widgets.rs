@@ -11,6 +11,15 @@ use crate::engine::Source;
 use crate::i18n::{Lang, l, lang};
 use crate::icons::Icon;
 
+/// A shortcut written with the Mac's keys ("⌥⌘S"), as this system
+/// writes it: unchanged on the Mac, "Ctrl+Alt+S" on Linux.
+pub fn keys(mac: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return mac.to_string();
+    }
+    mac.replace("⌥⌘", "Ctrl+Alt+").replace('⌘', "Ctrl+")
+}
+
 /// A round icon button with no frame until hovered.
 pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool) -> egui::Response {
     let color = tokens(ui.ctx()).foreground;
@@ -843,6 +852,18 @@ pub fn words(query: &str) -> Vec<String> {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_use_the_keys_of_the_system() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(keys("⌥⌘S"), "⌥⌘S");
+            assert_eq!(keys("⌘1"), "⌘1");
+        } else {
+            assert_eq!(keys("⌥⌘S"), "Ctrl+Alt+S");
+            assert_eq!(keys("⌘1"), "Ctrl+1");
+            assert_eq!(keys("⌘←"), "Ctrl+←");
+        }
+    }
 
     #[test]
     fn a_broken_cover_is_asked_again_less_and_less_often() {

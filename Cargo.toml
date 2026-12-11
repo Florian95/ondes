@@ -3,7 +3,7 @@ name = "ondes"
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
-description = "A Sonos remote for macOS, written with egui and fastframe"
+description = "A Sonos remote for macOS and Linux, written with egui and fastframe"
 license = "MIT"
 repository = "https://github.com/Florian95/ondes"
 publish = false
@@ -26,11 +26,18 @@ if-addrs = "0.13"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", version = "0.20.0" }
 fastframe-now-playing = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0", version = "0.20.0" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "objc2-core-graphics", "NSApplication", "NSWindow", "NSResponder", "NSView", "NSButton", "NSControl"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSLocale", "NSArray", "NSString"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFMachPort", "CFRunLoop"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["wayland", "x11"] }
+# The title bar GNOME leaves to the app under Wayland.
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita"] }
 
 [profile.dev.package."*"]
 opt-level = 2

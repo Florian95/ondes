@@ -28,7 +28,11 @@ pub unsafe fn sandbox_home() {
         log::warn!("démo : {error}");
     }
     // SAFETY: the caller runs this before any thread reads the environment.
-    unsafe { std::env::set_var("HOME", &home) };
+    unsafe {
+        std::env::set_var("HOME", &home);
+        // On Linux eframe and `data_file` would go there before HOME.
+        std::env::remove_var("XDG_DATA_HOME");
+    }
 }
 
 /// A real record: its tracks and their lengths in seconds, as

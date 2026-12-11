@@ -1651,7 +1651,12 @@ impl Worker {
             }
             Command::ShareHistory(on) => {
                 let folder = history::icloud_folder().filter(|_| on);
-                self.history.share(folder, &history::mac_name());
+                // The Mac's name is asked for only when there is a folder to share.
+                let mac = folder
+                    .as_ref()
+                    .map(|_| history::mac_name())
+                    .unwrap_or_default();
+                self.history.share(folder, &mac);
                 self.last_shared = Some(Instant::now());
                 self.publish_history();
             }

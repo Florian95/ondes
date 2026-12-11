@@ -1,15 +1,15 @@
 # Contributing to Ondes
 
-Ondes is a small native Sonos remote for the Mac. Changes should make it
-better at controlling speakers that already work, without adding a hosted
-backend, telemetry or a browser engine.
+Ondes is a small native Sonos remote for the Mac and Linux. Changes should
+make it better at controlling speakers that already work, without adding a
+hosted backend, telemetry or a browser engine.
 
 ## Before opening an issue
 
 Search open and closed issues first. For a bug, use the bug form: the Ondes
-version, your macOS version, the Sonos models involved, the exact steps and
-what you expected. Run Ondes from a terminal with `RUST_LOG=ondes=debug` to
-get a log.
+version, your macOS version or your Linux distribution and desktop, the Sonos
+models involved, the exact steps and what you expected. Run Ondes from a
+terminal with `RUST_LOG=ondes=debug` to get a log.
 
 For a feature, describe the problem you have before the solution you
 imagine. Discuss large changes in an issue before writing code.
@@ -36,9 +36,9 @@ and your history are personal. Use the demo house (`--demo`, see
    players instead of guessing what a command did.
 4. **Small dependency surface.** A new crate needs a concrete benefit worth
    its build time and maintenance.
-5. **Private data stays on the Mac.** Never log service tokens. The history
-   leaves the Mac only through the user's own iCloud Drive, and only when they
-   turn sharing on.
+5. **Private data stays on the computer.** Never log service tokens. The
+   history leaves the Mac only through the user's own iCloud Drive, and only
+   when they turn sharing on.
 
 ## Pull requests
 

@@ -355,6 +355,9 @@ fn take_missing<T: PartialEq + Clone>(mine: &mut Vec<T>, theirs: &[T]) -> (bool,
 
 /// The `Ondes` folder of iCloud Drive, when iCloud Drive is on.
 pub fn icloud_folder() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
     let home = std::env::var_os("HOME")?;
     let drive = PathBuf::from(home).join("Library/Mobile Documents/com~apple~CloudDocs");
     drive.is_dir().then(|| drive.join("Ondes"))

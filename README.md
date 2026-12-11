@@ -4,7 +4,7 @@
 
 <h1 align="center">Ondes</h1>
 
-<p align="center"><strong>Your Sonos speakers, controlled from the Mac.</strong><br>A native macOS remote for Sonos, written in Rust.</p>
+<p align="center"><strong>Your Sonos speakers, controlled from the Mac or Linux.</strong><br>A native remote for Sonos on macOS and Linux, written in Rust.</p>
 
 <p align="center">
   <a href="#download">Download</a> ·
@@ -48,6 +48,8 @@ Ondes next to the Sonos app for Mac. In bold, what Ondes does better.
 | Media keys | **Yes, and Now Playing in Control Center** | Yes |
 | Menu bar item | **Yes, with the album art** | No |
 | Mac volume keys on the speakers | **Yes, if you turn it on** | No |
+| **System** | | |
+| Runs on Linux | **Yes, X11 or Wayland** | No, macOS and Windows only |
 
 Sonos facts checked on December 9, 2026, in
 [Sonos's support page](https://support.sonos.com/en/article/supported-features-in-the-sonos-desktop-app)
@@ -95,6 +97,11 @@ later, on Apple silicon and Intel Macs, on the same network as the speakers.
 It is signed and notarized by Apple. macOS asks once for access to the local
 network.
 
+On Linux, download the `linux-x86_64` archive of the same release, extract it
+and run `./ondes`. It runs on 64-bit Intel and AMD PCs with glibc 2.35 or
+later (Ubuntu 22.04, Debian 12 and later). See [On Linux](#on-linux) for what
+differs from the Mac.
+
 ## Build it
 
 You need Rust 1.98 or later.
@@ -121,13 +128,31 @@ cargo run --release -- --demo
 
 [DEMO.md](DEMO.md) explains the demo and how the screenshots above are made.
 
+### On Linux
+
+```sh
+cargo build --release
+./target/release/ondes
+```
+
+It needs an X11 or Wayland session with OpenGL. The Linux build has no menu
+bar item, no Mac volume keys and no history sharing, and closing the window
+or Ctrl W quits Ondes. Shortcuts use Ctrl where the Mac uses ⌘, and Alt for
+⌥. The media keys and the desktop's player controls go through MPRIS.
+Sign-in pages open with `xdg-open`.
+
+`sh packaging/linux.sh` builds the release archive in a Debian 12 container,
+so the binary runs on older distributions too:
+`target/linux/Ondes-<version>-linux-x86_64.tar.gz`.
+
 ## Privacy
 
 Ondes talks to the speakers on your local network, to the music services to
 search and browse, and to the App Store for the services' logos. There is
 no Ondes server and no telemetry. The history stays in
-`~/Library/Application Support/Ondes`, or in your iCloud Drive if you share it
-between Macs. The access you give a music service stays on the Mac.
+`~/Library/Application Support/Ondes` (`~/.local/share/ondes` on Linux), or in
+your iCloud Drive if you share it between Macs. The access you give a music
+service stays on your computer.
 
 ## Contributing
 

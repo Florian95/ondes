@@ -21,7 +21,7 @@ use crate::journal::Journal;
 use crate::library::{Ask, Library, Shelf};
 use crate::smapi::{Entry, Kind};
 use crate::sonos::Item;
-use crate::widgets::{Act, Levels, art, clock, icon_button, mode_button, spinner};
+use crate::widgets::{Act, Levels, art, clock, icon_button, keys, mode_button, spinner};
 use crate::{explore, journal, launcher, mini, panel, services};
 
 /// Where the panel's state is kept between launches.
@@ -43,6 +43,7 @@ const READ_QUALITY: &str = "ondes-analyse-qualite";
 /// Whether the volume goes down over a sleep timer's last minutes.
 const FADE_ON_SLEEP: &str = "ondes-fondu-veille";
 /// Whether the keyboard's volume keys go to the group on screen.
+#[cfg(target_os = "macos")]
 const VOLUME_KEYS: &str = "ondes-touches-volume";
 const SHARE_HISTORY: &str = "ondes-historique-icloud";
 /// A room's row in the list, and the space above a group's first one.
@@ -157,6 +158,7 @@ pub struct App {
     pub scene_name: Option<String>,
     desktop: Option<Desktop>,
     /// The volume keys, taken while switched on.
+    #[cfg(target_os = "macos")]
     volume_keys: Option<crate::volume_keys::VolumeKeys>,
     /// What the last volume key set, for the bubble.
     pub volume_shown: Option<crate::volume_bubble::Shown>,
@@ -285,6 +287,7 @@ impl App {
             // Screenshots and the demo leave the menu bar and the media
             // keys to the running app.
             desktop: (args.screenshot.is_none() && !args.demo).then(|| Desktop::start(ctx)),
+            #[cfg(target_os = "macos")]
             volume_keys: (args.screenshot.is_none() && Self::volume_keys_on(ctx))
                 .then(|| crate::volume_keys::VolumeKeys::start(ctx.clone())),
             volume_shown: None,
@@ -475,17 +478,20 @@ impl App {
     }
 
     /// Off until asked: it needs a permission macOS asks for.
+    #[cfg(target_os = "macos")]
     pub fn volume_keys_on(ctx: &egui::Context) -> bool {
         ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(VOLUME_KEYS)))
             .unwrap_or(false)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn set_volume_keys(&mut self, ctx: &egui::Context, on: bool) {
         Self::set_setting(ctx, VOLUME_KEYS, on);
         self.volume_keys = on.then(|| crate::volume_keys::VolumeKeys::start(ctx.clone()));
     }
 
     /// Whether macOS lets Ondes take the volume keys, while switched on.
+    #[cfg(target_os = "macos")]
     pub fn volume_keys_status(&self) -> Option<crate::volume_keys::Status> {
         self.volume_keys.as_ref().map(|keys| keys.status())
     }
@@ -505,6 +511,7 @@ impl App {
             .unwrap_or(false)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn set_share_history(&mut self, ctx: &egui::Context, on: bool) {
         Self::set_setting(ctx, SHARE_HISTORY, on);
         self.engine.send(Command::ShareHistory(on));
@@ -530,7 +537,12 @@ impl App {
     }
 
     /// Hides the main window; ⌘Q or the menu bar's "Quitter" ends the app.
+    /// Linux has no menu-bar item to bring it back: the app ends there.
     pub fn hide_window(&mut self, ctx: &egui::Context) {
+        if !cfg!(target_os = "macos") {
+            self.quit(ctx);
+            return;
+        }
         self.window_hidden = true;
         ctx.send_viewport_cmd_to(
             egui::ViewportId::ROOT,
@@ -881,11 +893,13 @@ impl App {
                 Action::Quit => self.quit(ctx),
             }
         }
+        #[cfg(target_os = "macos")]
         self.volume_keys();
     }
 
     /// The volume keys on the group on screen while it plays; the Mac's
     /// own volume else.
+    #[cfg(target_os = "macos")]
     fn volume_keys(&mut self) {
         use crate::volume_keys::{Key, next_volume};
         let Some(keys) = &self.volume_keys else {
@@ -1051,6 +1065,7 @@ impl eframe::App for App {
         self.keep_selection();
         // Closing the window hides it; the app ends with ⌘Q or "Quitter".
         if ctx.input(|i| i.viewport().close_requested())
+            && cfg!(target_os = "macos")
             && !self.quitting
             && self.args.screenshot.is_none()
         {
@@ -1069,6 +1084,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         crate::volume_bubble::show(self, &ctx);
         if self.mini_open || self.volume_shown.is_some() {
+            #[cfg(target_os = "macos")]
             crate::desktop::keep_buttonless();
         }
         if self.window_hidden {
@@ -1212,17 +1228,12 @@ pub fn header(app: &mut App, ui: &mut Ui, title: &str, subtitle: &str) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (icon, tip) = if app.panel_open {
-                (
-                    Icon::PanelClose,
-                    l("Masquer le panneau (⌥⌘S)", "Hide panel (⌥⌘S)"),
-                )
+                (Icon::PanelClose, l("Masquer le panneau", "Hide panel"))
             } else {
-                (
-                    Icon::PanelOpen,
-                    l("Afficher le panneau (⌥⌘S)", "Show panel (⌥⌘S)"),
-                )
+                (Icon::PanelOpen, l("Afficher le panneau", "Show panel"))
             };
-            if icon_button(ui, icon, tip, false).clicked() {
+            let tip = format!("{tip} ({})", keys("⌥⌘S"));
+            if icon_button(ui, icon, &tip, false).clicked() {
                 app.toggle_panel(ui.ctx());
             }
             if app.view == View::Playing {
@@ -1512,7 +1523,7 @@ impl App {
                 "⌘5",
             ),
         ];
-        for (view, icon, label, keys) in lines {
+        for (view, icon, label, shortcut) in lines {
             let width = ui.available_width() - 2.0 * (margin - 6.0);
             let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
             let rect = rect.translate(vec2(margin - 6.0, 0.0));
@@ -1548,7 +1559,7 @@ impl App {
             painter.text(
                 pos2(rect.right() - 12.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
-                keys,
+                keys(shortcut),
                 crate::widgets::mono(11.0),
                 theme.muted_foreground,
             );
@@ -2179,14 +2190,8 @@ impl App {
                 }
             });
             ui.add_enabled_ui(steps, |ui| {
-                if icon_button(
-                    ui,
-                    Icon::Previous,
-                    l("Précédent (⌘←)", "Previous (⌘←)"),
-                    false,
-                )
-                .clicked()
-                {
+                let tip = format!("{} ({})", l("Précédent", "Previous"), keys("⌘←"));
+                if icon_button(ui, Icon::Previous, &tip, false).clicked() {
                     self.engine.send(Command::Previous(id.clone()));
                 }
             });
@@ -2209,8 +2214,8 @@ impl App {
                 && (1..crate::engine::QUEUE_READ as usize).contains(&self.model.queue.1.len())
                 && group.now.track as usize >= self.model.queue.1.len();
             ui.add_enabled_ui(steps && !last, |ui| {
-                if icon_button(ui, Icon::Next, l("Suivant (⌘→)", "Next (⌘→)"), false).clicked()
-                {
+                let tip = format!("{} ({})", l("Suivant", "Next"), keys("⌘→"));
+                if icon_button(ui, Icon::Next, &tip, false).clicked() {
                     self.engine.send(Command::Next(id.clone()));
                 }
             });
