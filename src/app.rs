@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use fastframe_fonts::Weight;
-use fastframe_ui::{Button, ButtonRole, Label, Rounded, Slider, TextRole, tokens};
+use fastframe_ui::{Button, ButtonRole, Label, Rounded, Slider, TextRole, TypeStyle, tokens};
 
 use crate::Args;
 use crate::actions::Playable;
@@ -1192,40 +1192,9 @@ impl eframe::App for App {
 /// side panel's button at the right.
 pub fn header(app: &mut App, ui: &mut Ui, title: &str, subtitle: &str) {
     let theme = tokens(ui.ctx());
+    // The buttons first, from the right: the title and where the sound
+    // comes from take what is left, cut short in a narrow window.
     ui.horizontal(|ui| {
-        ui.add(egui::Label::new(
-            RichText::new(title)
-                .font(Weight::SemiBold.font_id(20.0))
-                .color(theme.foreground),
-        ));
-        ui.add_space(10.0);
-        // In the playing view, where the sound comes from is a quiet
-        // label with its source's icon.
-        let source = (app.view == View::Playing)
-            .then(|| app.group().map(|g| source_icon(&g.now.source)))
-            .flatten();
-        match source {
-            Some(icon) if !subtitle.is_empty() => {
-                let ink = theme.foreground.lerp_to_gamma(theme.muted, 0.3);
-                egui::Frame::new()
-                    .fill(theme.muted)
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add(icon.image(ink, 14.0));
-                        ui.add(Label::new(subtitle).font(TextRole::Subheadline).color(ink));
-                    });
-            }
-            _ if !subtitle.is_empty() => {
-                ui.add(
-                    Label::new(subtitle)
-                        .font(TextRole::Subheadline)
-                        .color(theme.muted_foreground),
-                );
-            }
-            _ => {}
-        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (icon, tip) = if app.panel_open {
                 (Icon::PanelClose, l("Masquer le panneau", "Hide panel"))
@@ -1240,6 +1209,68 @@ pub fn header(app: &mut App, ui: &mut Ui, title: &str, subtitle: &str) {
                 now_buttons(app, ui);
                 transfer_button(app, ui);
             }
+            ui.add_space(12.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                // In the playing view, where the sound comes from is a
+                // quiet label with its source's icon.
+                let source = (app.view == View::Playing)
+                    .then(|| app.group().map(|g| source_icon(&g.now.source)))
+                    .flatten();
+                let ink = theme.foreground.lerp_to_gamma(theme.muted, 0.3);
+                let ctx = ui.ctx().clone();
+                let width = |text: &str, style: TypeStyle| style.layout(&ctx, text, ink).size().x;
+                let title_width = width(title, TypeStyle::new(20.0, Weight::SemiBold));
+                let subtitle_width = width(subtitle, TextRole::Subheadline.style(&ctx));
+                let icon_width = if source.is_some() { 30.0 } else { 0.0 };
+                // Too narrow for both: the title is cut short and the
+                // source keeps only its icon.
+                let full = title_width + 10.0 + icon_width + 6.0 + subtitle_width;
+                let spelled = subtitle.is_empty() || full <= ui.available_width();
+                let room = if spelled {
+                    full - title_width
+                } else {
+                    10.0 + icon_width
+                };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - room).max(0.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(Weight::SemiBold.font_id(20.0))
+                                .color(theme.foreground),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.add_space(10.0);
+                match source {
+                    Some(icon) if !subtitle.is_empty() => {
+                        egui::Frame::new()
+                            .fill(theme.muted)
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(icon.image(ink, 14.0));
+                                if spelled {
+                                    ui.add(
+                                        Label::new(subtitle).font(TextRole::Subheadline).color(ink),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(subtitle);
+                    }
+                    _ if spelled && !subtitle.is_empty() => {
+                        ui.add(
+                            Label::new(subtitle)
+                                .font(TextRole::Subheadline)
+                                .color(theme.muted_foreground),
+                        );
+                    }
+                    _ => {}
+                }
+            });
         });
     });
 }
@@ -1767,7 +1798,15 @@ impl App {
             });
             return;
         };
-        let side = (ui.available_width() * 0.42).clamp(200.0, 300.0).round();
+        let width = ui.available_width();
+        // Too narrow for the song beside the cover, it goes under it.
+        let stacked = width < 480.0;
+        let side = if stacked {
+            width.min(260.0)
+        } else {
+            (width * 0.42).clamp(200.0, 300.0)
+        }
+        .round();
         // Painted first, under everything: the header, the cover and the
         // controls, then a fade.
         let accent = self.tint(ui, &group, side + 160.0);
@@ -1778,45 +1817,62 @@ impl App {
             ui.disable();
         }
         ui.add_space(28.0);
+        let bottom = ui.max_rect();
 
-        ui.horizontal_top(|ui| {
-            let cover = art(ui, group.now.art.as_deref(), &group.now.source, side, 12);
-            if self.model.waiting(&group) {
-                crate::widgets::waiting_over(ui, cover.rect, 12);
-            }
-            ui.add_space(32.0);
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), side),
-                Layout::top_down(Align::Min),
-                |ui| self.details(ui, &group, side, accent),
-            );
-        });
-
-        ui.add_space(36.0);
-        self.up_next(ui, &group);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if stacked {
+                    self.cover(ui, &group, side);
+                    ui.add_space(24.0);
+                    self.details(ui, &group, 0.0, accent);
+                } else {
+                    ui.horizontal_top(|ui| {
+                        self.cover(ui, &group, side);
+                        ui.add_space(32.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), side),
+                            Layout::top_down(Align::Min),
+                            |ui| self.details(ui, &group, side, accent),
+                        );
+                    });
+                }
+                ui.add_space(36.0);
+                self.up_next(ui, &group);
+            });
 
         if let Some((error, at)) = &self.model.error
             && at.elapsed() < Duration::from_secs(6)
         {
             let error = error.clone();
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.add_space(20.0);
-                ui.horizontal(|ui| {
-                    ui.add(Icon::Alert.image(theme.danger.background, 14.0));
-                    ui.add(
-                        Label::new(error)
-                            .font(TextRole::Subheadline)
-                            .color(theme.danger.background),
-                    );
-                });
+            let mut ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bottom)
+                    .layout(Layout::bottom_up(Align::Min)),
+            );
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add(Icon::Alert.image(theme.danger.background, 14.0));
+                ui.add(
+                    Label::new(error)
+                        .font(TextRole::Subheadline)
+                        .color(theme.danger.background),
+                );
             });
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
     }
 
+    fn cover(&self, ui: &mut Ui, group: &Group, side: f32) {
+        let cover = art(ui, group.now.art.as_deref(), &group.now.source, side, 12);
+        if self.model.waiting(group) {
+            crate::widgets::waiting_over(ui, cover.rect, 12);
+        }
+    }
+
     /// The song, the progress bar, the transport and the group's volume,
-    /// laid out to the cover's height.
-    fn details(&mut self, ui: &mut Ui, group: &Group, side: f32, accent: Color32) {
+    /// the controls brought down to `height`: the cover's, beside it.
+    fn details(&mut self, ui: &mut Ui, group: &Group, height: f32, accent: Color32) {
         let theme = tokens(ui.ctx());
         let now = &group.now;
         let top = ui.cursor().top();
@@ -1930,7 +1986,7 @@ impl App {
         const QUALITY_LINE: f32 = 20.0;
         let controls = 128.0 + QUALITY_LINE + 10.0;
         let used = ui.cursor().top() - top;
-        ui.add_space((side - controls - used).max(8.0));
+        ui.add_space((height - controls - used).max(8.0));
         let (line, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), QUALITY_LINE), Sense::hover());
         if let Some(quality) = self.quality(group) {
