@@ -4,15 +4,15 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align, Layout, Sense, Ui, vec2};
+use egui::{Align, Layout, Sense, Ui, UiBuilder, vec2};
 use fastframe_ui::{
-    Button, Input, Label, Picker, Slider, Tab, TabBar, TextRole, Toggle, button_styles,
-    picker_styles, toggle_styles, tokens,
+    Button, Disclosure, Input, Label, Picker, SettingItem, Slider, Tab, TabBar, TextRole, Toggle,
+    button_styles, picker_styles, toggle_styles, tokens,
 };
 
 use crate::actions::{self, Playable};
 use crate::app::{App, View};
-use crate::engine::{Command, Group, Source};
+use crate::engine::{Audio, Command, Group, Source, Surround};
 use crate::i18n::{Lang, l, lang};
 use crate::icons::Icon;
 use crate::settings::{card, divider};
@@ -844,13 +844,188 @@ fn room_sound(app: &mut App, ui: &mut Ui, group: &Group) {
         row(ui, spinner);
         return;
     };
-    // The sliders together, then the switches.
+    let room = selected.as_str();
+    let tv = audio.night.is_some() || audio.dialog.is_some();
+    // With a sub or rear speakers, a room has too many settings for one
+    // list: each kind folds under a line that says its values.
+    if audio.sub.is_none() && audio.surround.is_none() {
+        eq_rows(app, ui, room, &audio);
+        if tv {
+            divider(ui);
+            tv_rows(app, ui, room, &audio);
+        }
+        return;
+    }
+    fold(
+        app,
+        ui,
+        Fold::Eq,
+        l("Égaliseur", "EQ"),
+        &eq_summary(&audio),
+        None,
+        |app, ui| eq_rows(app, ui, room, &audio),
+    );
+    if let Some(level) = audio.sub {
+        divider(ui);
+        let mut on = audio.sub_on;
+        if fold(
+            app,
+            ui,
+            Fold::Sub,
+            l("Caisson", "Sub"),
+            &sub_summary(level, audio.sub_on),
+            on.as_mut(),
+            |app, ui| {
+                row(ui, |ui| {
+                    tone(
+                        ui,
+                        app,
+                        l("Niveau", "Level"),
+                        room,
+                        level,
+                        -15..=15,
+                        |u, v| Command::Eq(u, "SubGain", v),
+                    )
+                })
+            },
+        ) {
+            let on = on.unwrap_or_default();
+            app.engine
+                .send(Command::Eq(room.to_string(), "SubEnable", on as i32));
+        }
+    }
+    if let Some(surround) = &audio.surround {
+        divider(ui);
+        let mut on = surround.on;
+        if fold(
+            app,
+            ui,
+            Fold::Surround,
+            l("Audio surround", "Surround Audio"),
+            &surround_summary(surround),
+            Some(&mut on),
+            |app, ui| surround_rows(app, ui, room, surround),
+        ) {
+            app.engine
+                .send(Command::Eq(room.to_string(), "SurroundEnable", on as i32));
+        }
+    }
+    if tv {
+        divider(ui);
+        fold(
+            app,
+            ui,
+            Fold::Tv,
+            l("Télé", "TV"),
+            &tv_summary(&audio),
+            None,
+            |app, ui| tv_rows(app, ui, room, &audio),
+        );
+    }
+}
+
+/// The kinds of a room's sound settings, each folding under its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fold {
+    Eq,
+    Sub,
+    Surround,
+    Tv,
+}
+
+/// One kind of settings under a line with its title, its values and, at
+/// the end, the switch that turns it off. One kind unfolds at a time.
+/// True when the switch was flipped.
+fn fold(
+    app: &mut App,
+    ui: &mut Ui,
+    kind: Fold,
+    title: &str,
+    summary: &str,
+    switch: Option<&mut bool>,
+    body: impl FnOnce(&mut App, &mut Ui),
+) -> bool {
+    let theme = tokens(ui.ctx());
+    let mut open = app.sound_fold == Some(kind);
+    let mut flipped = false;
+    Disclosure::new(title)
+        .id_salt(("réglages", kind))
+        .open(&mut open)
+        .show_with_header(
+            ui,
+            |ui, open| {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *open = !*open;
+                }
+                let angle = if *open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                };
+                Icon::Open
+                    .image(theme.muted_foreground, 14.0)
+                    .rotate(angle, egui::Vec2::splat(0.5))
+                    .paint_at(
+                        ui,
+                        egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 6.0, rect.center().y),
+                            egui::Vec2::splat(14.0),
+                        ),
+                    );
+                let mut words = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + 22.0, rect.top() + 9.0),
+                            egui::pos2(rect.right() - 56.0, rect.bottom()),
+                        ))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                words.spacing_mut().item_spacing.y = 2.0;
+                words.add(Label::new(title).font(TextRole::Body));
+                words.add(
+                    Label::new(summary)
+                        .font(TextRole::Caption)
+                        .color(theme.muted_foreground),
+                );
+                if let Some(on) = switch {
+                    let mut end = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(egui::Rect::from_min_max(
+                                egui::pos2(rect.right() - 44.0, rect.top()),
+                                rect.max,
+                            ))
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    flipped = end
+                        .add(
+                            Toggle::without_label(on)
+                                .style(&toggle_styles::Switch)
+                                .small(),
+                        )
+                        .changed();
+                }
+            },
+            |ui| body(app, ui),
+        );
+    if open != (app.sound_fold == Some(kind)) {
+        app.sound_fold = open.then_some(kind);
+    }
+    flipped
+}
+
+/// Bass and treble, then loudness.
+fn eq_rows(app: &mut App, ui: &mut Ui, room: &str, audio: &Audio) {
     row(ui, |ui| {
         tone(
             ui,
             app,
             l("Basses", "Bass"),
-            &selected,
+            room,
             audio.bass,
             -10..=10,
             Command::Bass,
@@ -859,22 +1034,11 @@ fn room_sound(app: &mut App, ui: &mut Ui, group: &Group) {
             ui,
             app,
             l("Aigus", "Treble"),
-            &selected,
+            room,
             audio.treble,
             -10..=10,
             Command::Treble,
         );
-        if let Some(sub) = audio.sub {
-            tone(
-                ui,
-                app,
-                l("Caisson", "Sub"),
-                &selected,
-                sub,
-                -15..=15,
-                |u, v| Command::Eq(u, "SubGain", v),
-            );
-        }
     });
     divider(ui);
     row(ui, |ui| {
@@ -891,11 +1055,49 @@ fn room_sound(app: &mut App, ui: &mut Ui, group: &Group) {
         .changed()
         {
             app.engine
-                .send(Command::Loudness(selected.clone(), loudness));
+                .send(Command::Loudness(room.to_string(), loudness));
         }
     });
+}
+
+/// The rear speakers' levels, then what music plays on them.
+fn surround_rows(app: &mut App, ui: &mut Ui, room: &str, surround: &Surround) {
+    row(ui, |ui| {
+        tone(ui, app, "TV", room, surround.tv, -15..=15, |u, v| {
+            Command::Eq(u, "SurroundLevel", v)
+        });
+        tone(
+            ui,
+            app,
+            l("Musique", "Music"),
+            room,
+            surround.music,
+            -15..=15,
+            |u, v| Command::Eq(u, "MusicSurroundLevel", v),
+        );
+    });
+    divider(ui);
+    SettingItem::new(l("Lecture de musique", "Music Playback")).show(ui, |ui| {
+        let mut full = surround.full;
+        ui.add(
+            Picker::new(("lecture", room), &mut full)
+                .items([
+                    (false, l("Ambiant", "Ambient")),
+                    (true, l("Complet", "Full")),
+                ])
+                .style(&picker_styles::Segmented)
+                .small(),
+        );
+        if full != surround.full {
+            app.engine
+                .send(Command::Eq(room.to_string(), "SurroundMode", full as i32));
+        }
+    });
+}
+
+/// Night sound and speech enhancement, where the room has them.
+fn tv_rows(app: &mut App, ui: &mut Ui, room: &str, audio: &Audio) {
     if let Some(night) = audio.night {
-        divider(ui);
         row(ui, |ui| {
             let mut on = night;
             if switch(
@@ -910,12 +1112,14 @@ fn room_sound(app: &mut App, ui: &mut Ui, group: &Group) {
             .changed()
             {
                 app.engine
-                    .send(Command::Eq(selected.clone(), "NightMode", on as i32));
+                    .send(Command::Eq(room.to_string(), "NightMode", on as i32));
             }
         });
     }
     if let Some(dialog) = audio.dialog {
-        divider(ui);
+        if audio.night.is_some() {
+            divider(ui);
+        }
         row(ui, |ui| {
             let mut on = dialog;
             if switch(
@@ -927,9 +1131,69 @@ fn room_sound(app: &mut App, ui: &mut Ui, group: &Group) {
             .changed()
             {
                 app.engine
-                    .send(Command::Eq(selected.clone(), "DialogLevel", on as i32));
+                    .send(Command::Eq(room.to_string(), "DialogLevel", on as i32));
             }
         });
+    }
+}
+
+/// "+2" above zero, "-3" below.
+fn signed(level: i32) -> String {
+    if level > 0 {
+        format!("+{level}")
+    } else {
+        level.to_string()
+    }
+}
+
+fn eq_summary(audio: &Audio) -> String {
+    let mut parts = vec![
+        format!("{} {}", l("Basses", "Bass"), signed(audio.bass)),
+        format!("{} {}", l("Aigus", "Treble"), signed(audio.treble)),
+    ];
+    if audio.loudness {
+        parts.push("Loudness".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn sub_summary(level: i32, on: Option<bool>) -> String {
+    if on == Some(false) {
+        return l("Coupé", "Off").to_string();
+    }
+    format!("{} {}", l("Niveau", "Level"), signed(level))
+}
+
+fn surround_summary(surround: &Surround) -> String {
+    if !surround.on {
+        return l("Coupées", "Off").to_string();
+    }
+    let music = if surround.full {
+        l("Complet", "Full")
+    } else {
+        l("Ambiant", "Ambient")
+    };
+    format!(
+        "TV {} · {} {} · {music}",
+        signed(surround.tv),
+        l("Musique", "Music"),
+        signed(surround.music)
+    )
+}
+
+fn tv_summary(audio: &Audio) -> String {
+    let on: Vec<&str> = [
+        (audio.night, l("Son de nuit", "Night Sound")),
+        (audio.dialog, l("Dialogues", "Speech")),
+    ]
+    .into_iter()
+    .filter(|(state, _)| *state == Some(true))
+    .map(|(_, name)| name)
+    .collect();
+    if on.is_empty() {
+        l("Tout est coupé", "All off").to_string()
+    } else {
+        on.join(" · ")
     }
 }
 
@@ -1084,12 +1348,7 @@ fn tone(
         app.engine
             .send(command(room.to_string(), level.round() as i32));
     }
-    let shown = level.round() as i32;
-    let text = if shown > 0 {
-        format!("+{shown}")
-    } else {
-        shown.to_string()
-    };
+    let text = signed(level.round() as i32);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(value_rect)
@@ -1100,4 +1359,38 @@ fn tone(
             .font(TextRole::Caption)
             .color(theme.muted_foreground),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folded_kind_says_its_values() {
+        let audio = Audio {
+            bass: 2,
+            treble: -3,
+            loudness: true,
+            night: Some(true),
+            dialog: Some(false),
+            ..Audio::default()
+        };
+        assert_eq!(eq_summary(&audio), "Basses +2 · Aigus -3 · Loudness");
+        assert_eq!(tv_summary(&audio), "Son de nuit");
+        assert_eq!(tv_summary(&Audio::default()), "Tout est coupé");
+        assert_eq!(sub_summary(0, Some(true)), "Niveau 0");
+        assert_eq!(sub_summary(5, Some(false)), "Coupé");
+        let surround = Surround {
+            on: true,
+            tv: 1,
+            music: 0,
+            full: true,
+        };
+        assert_eq!(surround_summary(&surround), "TV +1 · Musique 0 · Complet");
+        let off = Surround {
+            on: false,
+            ..surround
+        };
+        assert_eq!(surround_summary(&off), "Coupées");
+    }
 }

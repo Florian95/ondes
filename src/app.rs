@@ -128,6 +128,8 @@ pub struct App {
     panel_open: bool,
     /// The room whose sound settings are open.
     pub sound_room: Option<String>,
+    /// Which kind of the room's sound settings is unfolded.
+    pub sound_fold: Option<crate::panel::Fold>,
     pub levels: Levels,
     /// When each room's sound settings were last asked for.
     pub audio_asked: HashMap<String, Instant>,
@@ -265,6 +267,7 @@ impl App {
                     .data_mut(|d| d.get_persisted(egui::Id::unique(PANEL_OPEN)))
                     .unwrap_or(true),
             sound_room: None,
+            sound_fold: Some(crate::panel::Fold::Eq),
             levels: Levels::default(),
             audio_asked: HashMap::new(),
             seek: None,

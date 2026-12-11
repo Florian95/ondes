@@ -156,6 +156,8 @@ mod tests {
             volume: 10,
             mute: false,
             battery: None,
+            sub: false,
+            surrounds: false,
         }
     }
 

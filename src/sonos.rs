@@ -38,6 +38,10 @@ pub struct Member {
     pub players: Vec<String>,
     /// A portable speaker's battery (Move, Roam).
     pub battery: Option<Battery>,
+    /// A sub is paired to it.
+    pub sub: bool,
+    /// A home theatre's rear speakers are paired to it.
+    pub surrounds: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,6 +794,7 @@ fn parse_topology(xml: &str) -> Result<Vec<TopologyGroup>> {
             .map(|n| {
                 let ip = host(*n);
                 let pair = n.attribute("ChannelMapSet").unwrap_or_default();
+                let home_theatre = n.attribute("HTSatChanMapSet").unwrap_or_default();
                 let uuid = n.attribute("UUID").unwrap_or_default();
                 // The pair's other speaker, then the satellites.
                 let mut players = vec![ip.clone()];
@@ -811,6 +816,8 @@ fn parse_topology(xml: &str) -> Result<Vec<TopologyGroup>> {
                     ip,
                     invisible: n.attribute("Invisible") == Some("1"),
                     battery: n.attribute("MoreInfo").and_then(parse_battery),
+                    sub: plays(home_theatre, "SW") || plays(pair, "SW"),
+                    surrounds: plays(home_theatre, "LR"),
                     speakers: if pair.is_empty() {
                         1
                     } else {
@@ -830,6 +837,16 @@ fn parse_topology(xml: &str) -> Result<Vec<TopologyGroup>> {
         groups.push(TopologyGroup { members });
     }
     Ok(groups)
+}
+
+/// Whether a player of a channel map ("RINCON_B:LF,RF;RINCON_D:SW;
+/// RINCON_E:LR;RINCON_F:RR") plays this channel: SW for a sub, LR for the
+/// left rear speaker.
+fn plays(map: &str, channel: &str) -> bool {
+    map.split(';')
+        .filter_map(|player| player.split(':').nth(1))
+        .flat_map(|channels| channels.split(','))
+        .any(|played| played == channel)
 }
 
 /// The address in a player's `Location`.
@@ -951,6 +968,22 @@ mod tests {
         // The players behind each room: the pair's two, the bar and its sub.
         assert_eq!(groups[0].members[1].players, ["10.0.0.2", "10.0.0.3"]);
         assert_eq!(groups[0].members[0].players, ["10.0.0.4", "10.0.0.6"]);
+        // A stereo pair has no sub; the bar has one, and no rear speakers.
+        assert!(!groups[0].members[1].sub);
+        assert!(groups[0].members[0].sub);
+        assert!(!groups[0].members[0].surrounds);
+    }
+
+    #[test]
+    fn a_room_has_the_satellites_its_channel_map_names() {
+        let home_theatre = "RINCON_B:LF,RF;RINCON_D:SW;RINCON_E:LR;RINCON_F:RR";
+        assert!(plays(home_theatre, "SW"));
+        assert!(plays(home_theatre, "LR"));
+        let pair = "RINCON_A:LF,LF;RINCON_C:RF,RF";
+        assert!(!plays(pair, "SW"));
+        assert!(!plays(pair, "LR"));
+        assert!(plays("RINCON_A:LF,LF;RINCON_C:RF,RF;RINCON_S:SW,SW", "SW"));
+        assert!(!plays("", "SW"));
     }
 
     #[test]

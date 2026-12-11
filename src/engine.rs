@@ -66,6 +66,10 @@ pub struct Room {
     pub mute: bool,
     /// A portable speaker's battery, as the topology last said.
     pub battery: Option<crate::sonos::Battery>,
+    /// A sub is paired to it.
+    pub sub: bool,
+    /// Rear speakers are paired to its soundbar.
+    pub surrounds: bool,
 }
 
 impl Room {
@@ -225,6 +229,20 @@ pub struct Audio {
     pub night: Option<bool>,
     pub dialog: Option<bool>,
     pub sub: Option<i32>,
+    /// The sub's switch.
+    pub sub_on: Option<bool>,
+    pub surround: Option<Surround>,
+}
+
+/// A home theatre's rear speakers, as the Sonos app sets them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Surround {
+    pub on: bool,
+    /// Their level for the TV and for music, from -15 to +15.
+    pub tv: i32,
+    pub music: i32,
+    /// Music plays on them in full rather than as ambience.
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -772,6 +790,28 @@ impl Worker {
         self.with_model(|m| m.error = Some((error, Instant::now())));
     }
 
+    /// Whether the topology gives the room a sub, then rear speakers.
+    fn satellites(&self, uuid: &str) -> (bool, bool) {
+        self.model
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.rooms()
+                    .find(|r| r.uuid == uuid)
+                    .map(|r| (r.sub, r.surrounds))
+            })
+            .unwrap_or_default()
+    }
+
+    fn surround(&self, address: &str) -> Result<Surround, String> {
+        Ok(Surround {
+            on: self.client.eq(address, "SurroundEnable")? == 1,
+            tv: self.client.eq(address, "SurroundLevel")?,
+            music: self.client.eq(address, "MusicSurroundLevel")?,
+            full: self.client.eq(address, "SurroundMode")? == 1,
+        })
+    }
+
     fn ip_of(&self, uuid: &str) -> Option<String> {
         let model = self.model.lock().ok()?;
         model.rooms().find(|r| r.uuid == uuid).map(|r| r.ip.clone())
@@ -1016,19 +1056,22 @@ impl Worker {
                     .iter()
                     .map(|m: &Member| {
                         let previous = old.get(&m.uuid);
+                        let room_models: Vec<String> = m
+                            .players
+                            .iter()
+                            .filter_map(|ip| models.get(ip).filter(|n| !n.is_empty()).cloned())
+                            .collect();
                         Room {
                             uuid: m.uuid.clone(),
                             name: m.name.clone(),
                             ip: m.ip.clone(),
                             speakers: m.speakers,
-                            models: m
-                                .players
-                                .iter()
-                                .filter_map(|ip| models.get(ip).filter(|n| !n.is_empty()).cloned())
-                                .collect(),
+                            sub: has_sub(m.sub, &room_models),
+                            models: room_models,
                             volume: previous.map_or(0, |r| r.volume),
                             mute: previous.is_some_and(|r| r.mute),
                             battery: m.battery,
+                            surrounds: m.surrounds,
                         }
                     })
                     .collect();
@@ -1454,6 +1497,9 @@ impl Worker {
             }
             Command::LoadAudio(uuid) => {
                 let address = ip(self, &uuid)?;
+                // A player answers the sub and surround settings without
+                // having them: only the topology and the model tell.
+                let (sub, surrounds) = self.satellites(&uuid);
                 let audio = Audio {
                     bass: self.client.tone(&address, "GetBass")?,
                     treble: self.client.tone(&address, "GetTreble")?,
@@ -1462,7 +1508,14 @@ impl Worker {
                     // alone has no satellites to tell it apart.
                     night: self.client.eq(&address, "NightMode").ok().map(|v| v == 1),
                     dialog: self.client.eq(&address, "DialogLevel").ok().map(|v| v == 1),
-                    sub: self.client.eq(&address, "SubGain").ok(),
+                    sub: sub
+                        .then(|| self.client.eq(&address, "SubGain").ok())
+                        .flatten(),
+                    sub_on: sub
+                        .then(|| self.client.eq(&address, "SubEnable").ok())
+                        .flatten()
+                        .map(|v| v == 1),
+                    surround: surrounds.then(|| self.surround(&address).ok()).flatten(),
                 };
                 self.with_model(|m| {
                     m.audio.insert(uuid, audio);
@@ -1753,10 +1806,19 @@ fn predict(model: &mut Model, command: &Command) {
         Command::Bass(uuid, level) => edit_audio(model, uuid, |a| a.bass = *level),
         Command::Treble(uuid, level) => edit_audio(model, uuid, |a| a.treble = *level),
         Command::Loudness(uuid, on) => edit_audio(model, uuid, |a| a.loudness = *on),
-        Command::Eq(uuid, kind, value) => edit_audio(model, uuid, |a| match *kind {
-            "NightMode" => a.night = Some(*value == 1),
-            "DialogLevel" => a.dialog = Some(*value == 1),
-            _ => a.sub = Some(*value),
+        Command::Eq(uuid, kind, value) => edit_audio(model, uuid, |a| {
+            let on = *value == 1;
+            match (*kind, a.surround.as_mut()) {
+                ("NightMode", _) => a.night = Some(on),
+                ("DialogLevel", _) => a.dialog = Some(on),
+                ("SubGain", _) => a.sub = Some(*value),
+                ("SubEnable", _) => a.sub_on = Some(on),
+                ("SurroundEnable", Some(s)) => s.on = on,
+                ("SurroundLevel", Some(s)) => s.tv = *value,
+                ("MusicSurroundLevel", Some(s)) => s.music = *value,
+                ("SurroundMode", Some(s)) => s.full = on,
+                _ => {}
+            }
         }),
         Command::RenameRoom(uuid, _, to) => {
             model.hold("topology".to_string());
@@ -1907,6 +1969,12 @@ fn edit_room(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Room)) {
     {
         edit(room);
     }
+}
+
+/// A sub paired to the room, or one wired to a Sonos Amp, which the
+/// topology does not list: SoCo's rule.
+fn has_sub(paired: bool, models: &[String]) -> bool {
+    paired || models.iter().any(|model| model == "Amp")
 }
 
 fn edit_audio(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Audio)) {
@@ -2267,6 +2335,8 @@ mod tests {
             volume: 0,
             mute: false,
             battery: None,
+            sub: false,
+            surrounds: false,
         };
         assert_eq!(room(&["Era 100", "Era 100"]).makeup(), "2 × Era 100");
         assert_eq!(room(&["Beam", "Sub Mini"]).makeup(), "Beam + Sub Mini");
@@ -2287,6 +2357,8 @@ mod tests {
             volume: 20,
             mute: false,
             battery: None,
+            sub: false,
+            surrounds: false,
         };
         let mut model = Model::default();
         let mut group = Group::alone(room);
@@ -2333,6 +2405,57 @@ mod tests {
         assert!(model.held("state:g"));
         predict(&mut model, &Command::Pause("g".into()));
         assert_eq!(model.groups[0].playback, Playback::Paused);
+    }
+
+    #[test]
+    fn an_amp_has_a_sub_the_topology_does_not_list() {
+        assert!(has_sub(false, &["Amp".to_string()]));
+        assert!(has_sub(
+            true,
+            &["Arc Ultra".to_string(), "Sub 4".to_string()]
+        ));
+        assert!(!has_sub(
+            false,
+            &["Era 100".to_string(), "Era 100".to_string()]
+        ));
+    }
+
+    #[test]
+    fn a_sound_setting_shows_at_once() {
+        let mut model = Model::default();
+        model.audio.insert(
+            "salon".into(),
+            Audio {
+                surround: Some(Surround::default()),
+                ..Audio::default()
+            },
+        );
+        for (kind, value) in [
+            ("NightMode", 1),
+            ("DialogLevel", 1),
+            ("SubGain", -4),
+            ("SubEnable", 0),
+            ("SurroundEnable", 1),
+            ("SurroundLevel", 3),
+            ("MusicSurroundLevel", -2),
+            ("SurroundMode", 1),
+        ] {
+            predict(&mut model, &Command::Eq("salon".into(), kind, value));
+        }
+        let audio = &model.audio["salon"];
+        assert_eq!(audio.night, Some(true));
+        assert_eq!(audio.dialog, Some(true));
+        assert_eq!(audio.sub, Some(-4));
+        assert_eq!(audio.sub_on, Some(false));
+        assert_eq!(
+            audio.surround,
+            Some(Surround {
+                on: true,
+                tv: 3,
+                music: -2,
+                full: true
+            })
+        );
     }
 
     #[test]
@@ -2403,6 +2526,8 @@ mod tests {
             volume: 30,
             mute: false,
             battery: None,
+            sub: false,
+            surrounds: false,
         }
     }
 
@@ -2473,6 +2598,8 @@ mod tests {
                         speakers: 1,
                         players: Vec::new(),
                         battery: None,
+                        sub: false,
+                        surrounds: false,
                     })
                     .collect(),
             })

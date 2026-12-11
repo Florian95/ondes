@@ -337,6 +337,8 @@ mod tests {
             volume: 0,
             mute: false,
             battery: None,
+            sub: false,
+            surrounds: false,
         });
         for name in &names[1..] {
             group.rooms.push(Room {

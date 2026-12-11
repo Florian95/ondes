@@ -9,7 +9,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::engine::{Audio, Command, Group, Model, NowPlaying, Playback, Repeat, Room, Source};
+use crate::engine::{
+    Audio, Command, Group, Model, NowPlaying, Playback, Repeat, Room, Source, Surround,
+};
 use crate::history::{Entry, Heard};
 use crate::quality::Quality;
 use crate::sonos::{Battery, Item};
@@ -190,6 +192,20 @@ impl Dice {
     }
 }
 
+/// A soundbar with its sub and two rear speakers.
+fn home_theater() -> Room {
+    let mut room = room(
+        "01",
+        "Living Room",
+        &["Arc Ultra", "Sub 4", "Era 300", "Era 300"],
+        30,
+    );
+    room.speakers = 1;
+    room.sub = true;
+    room.surrounds = true;
+    room
+}
+
 fn room(id: &str, name: &str, models: &[&str], volume: u8) -> Room {
     Room {
         uuid: format!("RINCON_DEMO{id}"),
@@ -201,6 +217,8 @@ fn room(id: &str, name: &str, models: &[&str], volume: u8) -> Room {
         volume,
         mute: false,
         battery: None,
+        sub: false,
+        surrounds: false,
     }
 }
 
@@ -269,10 +287,7 @@ pub fn model() -> Model {
         charging: false,
     });
     let mut living = group(
-        vec![
-            room("01", "Living Room", &["Arc Ultra", "Sub 4"], 30),
-            room("02", "Kitchen", &["Era 100"], 24),
-        ],
+        vec![home_theater(), room("02", "Kitchen", &["Era 100"], 24)],
         Playback::Playing,
         from_album(0, 2, 74),
         28,
@@ -319,7 +334,14 @@ pub fn model() -> Model {
                 loudness: true,
                 night: home_theater.then_some(false),
                 dialog: home_theater.then_some(true),
-                sub: home_theater.then_some(3),
+                sub: room.sub.then_some(3),
+                sub_on: room.sub.then_some(true),
+                surround: room.surrounds.then_some(Surround {
+                    on: true,
+                    tv: 2,
+                    music: 0,
+                    full: false,
+                }),
             };
             (room.uuid.clone(), audio)
         })
