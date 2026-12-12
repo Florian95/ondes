@@ -441,7 +441,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         <h2>Each group has its own settings.</h2>
         <p>The side panel's Group tab holds who plays with whom, the scenes, playback and the sound of each room. <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>S</kbd> shows or hides the panel.</p>
         <ul class="facts">
-          <li><strong>Scenes</strong> save the group's rooms and their volumes under a name. One click, or <kbd>⌘</kbd> <kbd>K</kbd>, sets them again.</li>
+          <li><strong>Scenes</strong> save the group's rooms and their volumes under a name. One click, or <kbd>⌘</kbd> <kbd>K</kbd>, sets them again. Ondes selects the first available room in the saved order to lead the group.</li>
           <li><strong>Room sound</strong>: bass and treble from −10 to +10, loudness. With a sub or surrounds, the settings fold by kind (EQ, sub, surround audio, TV), each line showing its values: sub on or off and its level, surrounds on or off, their TV and music levels, ambient or full music playback, night sound and dialog enhancement.</li>
           <li><strong>Crossfade</strong> between tracks, set per group.</li>
           <li><strong>Room names</strong> change from the panel too. Ondes refuses a name another room already has.</li>
@@ -478,12 +478,12 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         </article>
         <article class="cell reveal">
           <h3>A queue you can reorder.</h3>
-          <p>Drag a track to move it, double-click to play it, remove one or clear them all. Save the queue as a Sonos playlist.</p>
+          <p>Drag a track to move it, double-click to play it, remove one or clear them all. Save the queue as a Sonos playlist. If a speaker stops answering, queue edits resume once Ondes has read the list again.</p>
         </article>
         <article class="cell c-veille span-2 reveal" style="--i:1">
           <div>
             <h3>A sleep timer that lowers the sound.</h3>
-            <p style="margin-top:10px">15, 30 or 45 minutes, 1 hour or 90 minutes. If you want, the volume goes down over the last two minutes, as long as Ondes is open.</p>
+            <p style="margin-top:10px">Set a timer for 15, 30, 45, 60 or 90 minutes. Ondes can fade the sound over the last two minutes while the app is open. Adjusting the volume in Ondes stops the fade. When the timer ends, only rooms still in the group get their original volume back.</p>
           </div>
           <div class="media">
             <picture>
@@ -536,7 +536,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         </article>
         <article class="cell reveal">
           <h3>Services you choose.</h3>
-          <p>Ondes starts from the services in your favorites, and you add or remove others. A service that needs it asks you to allow Ondes once, on its own web page. That access stays on your computer and only serves search.</p>
+          <p>Ondes lists the services in your favorites. You can add a service even if you have no favorites yet. A service that needs it asks you to allow Ondes once, on its own web page. That access stays on your computer and only serves search.</p>
         </article>
         <article class="cell span-2 reveal" style="--i:1">
           <h3>The same actions wherever a track shows.</h3>
@@ -736,7 +736,7 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
         </details>
         <details>
           <summary>Which music services work?<i class="ph ph-plus" aria-hidden="true"></i></summary>
-          <p>The ones linked to your Sonos system. The Sonos app does not share its access with other apps, so some services ask you to allow Ondes once, on their own page. That access stays on your computer and is only used to search. Playback always goes through the account linked to your speakers.</p>
+          <p>The ones linked to your Sonos system. The Sonos app does not share its access with other apps, so some services ask you to allow Ondes once, on their own page. That access stays on your computer and is only used to search. Removing authorization clears that service's cached folders and search results. Playback always goes through the account linked to your speakers.</p>
         </details>
         <details>
           <summary>Where does my data go?<i class="ph ph-plus" aria-hidden="true"></i></summary>

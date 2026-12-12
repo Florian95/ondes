@@ -167,6 +167,24 @@ pub struct App {
     shot_requested: bool,
 }
 
+fn service_setup(model: &Model) -> Option<(&str, Vec<u32>)> {
+    let room = model.rooms().find(|r| !r.ip.is_empty())?;
+    let mut services: Vec<u32> = model
+        .favorites
+        .iter()
+        .chain(model.playlists.iter())
+        .map(|item| item.uri.as_str())
+        .chain(model.history.iter().map(|e| e.uri.as_str()))
+        .filter_map(catalog::service_id)
+        .collect();
+    if services.is_empty() && !model.library_read {
+        return None;
+    }
+    services.sort_unstable();
+    services.dedup();
+    Some((&room.ip, services))
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
         let ctx = &cc.egui_ctx;
@@ -587,14 +605,14 @@ impl App {
             ));
             return;
         }
-        let lead = scene.rooms.first().map(|(uuid, _)| uuid.clone());
-        for command in scene.commands(&self.model.groups) {
+        let Some((lead, commands)) = scene.commands(&self.model.groups) else {
+            return;
+        };
+        for command in commands {
             self.engine.send(command);
         }
-        if let Some(lead) = lead.filter(|l| self.model.rooms().any(|r| r.uuid == *l)) {
-            self.select(lead);
-            self.view = View::Playing;
-        }
+        self.select(lead);
+        self.view = View::Playing;
     }
 
     /// Keeps the group on screen as a scene under `name`, in place of a
@@ -758,42 +776,15 @@ impl App {
         if !same || self.named_services.is_none() {
             self.accounts = Arc::new(catalog::accounts(now.0.iter().chain(now.1.iter())));
             self.read_from = Some(now);
-            self.name_services();
-        }
-    }
-
-    /// Names to the library the services the favourites, the playlists
-    /// and the history use, when they change.
-    fn name_services(&mut self) {
-        let Some(ip) = self
-            .model
-            .groups
-            .iter()
-            .flat_map(|g| g.rooms.iter())
-            .map(|r| r.ip.clone())
-            .find(|ip| !ip.is_empty())
-        else {
-            return;
-        };
-        let mut services: Vec<u32> = self
-            .model
-            .favorites
-            .iter()
-            .chain(self.model.playlists.iter())
-            .map(|item| item.uri.as_str())
-            .chain(self.model.history.iter().map(|e| e.uri.as_str()))
-            .filter_map(catalog::service_id)
-            .collect();
-        // Before the favourites are read, the list would be empty for a
-        // moment and the services page would flash bare.
-        if services.is_empty() {
-            return;
-        }
-        services.sort_unstable();
-        services.dedup();
-        if self.named_services.as_ref() != Some(&services) {
-            self.named_services = Some(services.clone());
-            self.library.ask(Ask::Setup { ip, services });
+            if let Some((ip, services)) = service_setup(&self.model)
+                && self.named_services.as_ref() != Some(&services)
+            {
+                self.named_services = Some(services.clone());
+                self.library.ask(Ask::Setup {
+                    ip: ip.to_owned(),
+                    services,
+                });
+            }
         }
     }
 
@@ -1091,6 +1082,25 @@ impl eframe::App for App {
             mini::show(self, &ctx);
             return;
         }
+        let shelf = self.library.snapshot();
+        for service in &self.shelf.services {
+            let id = service.id;
+            if self.shelf.session(id) != shelf.session(id) {
+                self.explore.forget_service(id);
+                if self.asked_track.as_ref().is_some_and(|p| p.0 == id) {
+                    self.asked_track = None;
+                }
+                if self
+                    .opening
+                    .as_ref()
+                    .and_then(|o| catalog::service_id(&o.uri))
+                    == Some(id)
+                {
+                    self.opening = None;
+                }
+            }
+        }
+        self.shelf = shelf;
         crate::actions::follow(self);
         // A rename menu closed with a name half typed: forget it.
         if self.rename_in_menu && self.menu_frame + 1 < ctx.cumulative_frame_nr() {
@@ -1101,7 +1111,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.show_notice(&ctx);
-        self.shelf = self.library.snapshot();
         self.ask_quality(&ctx);
         self.read_model();
         self.shortcuts(&ctx);
@@ -2618,4 +2627,20 @@ fn link(ui: &mut Ui, text: RichText, tip: &str) -> egui::Response {
         );
     }
     response.on_hover_text(tip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_house_without_favorites_can_add_its_first_service() {
+        let mut model = crate::demo::model();
+        model.favorites = Arc::default();
+        model.playlists = Arc::default();
+        model.history = Arc::default();
+        assert_eq!(service_setup(&model), Some(("192.0.2.1", vec![])));
+        model.library_read = false;
+        assert_eq!(service_setup(&model), None);
+    }
 }

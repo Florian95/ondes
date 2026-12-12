@@ -256,6 +256,8 @@ pub enum Status {
 pub struct Model {
     pub status: Status,
     pub groups: Vec<Group>,
+    /// The first request for favorites and playlists has finished.
+    pub library_read: bool,
     pub favorites: Arc<Vec<Item>>,
     pub playlists: Arc<Vec<Item>>,
     /// The focused group's queue: its coordinator and its tracks.
@@ -305,6 +307,7 @@ impl Default for Model {
         Self {
             status: Status::Searching,
             groups: Vec::new(),
+            library_read: false,
             favorites: Arc::default(),
             playlists: Arc::default(),
             queue: (String::new(), Arc::default()),
@@ -330,7 +333,23 @@ impl Model {
     /// Whether `command` can go now: one for the players waits for them
     /// to answer again rather than failing slowly on each.
     pub fn accepts(&self, command: &Command) -> bool {
+        if let Command::RemoveTrack(id, _) | Command::MoveTrack(id, ..) | Command::PlayTrack(id, _) =
+            command
+            && (self.queue.0 != *id || self.busy(&format!("queue:{id}")))
+        {
+            return false;
+        }
         self.live() || !command.needs_players()
+    }
+
+    fn set_queue(&mut self, id: String, result: Result<Vec<Item>, String>) {
+        // Queue commands address positions. After a failed read the old
+        // position may already belong to a different track.
+        let Ok(items) = result else {
+            self.queue = Default::default();
+            return;
+        };
+        self.queue = (id, Arc::new(items));
     }
 
     fn set_live(&mut self, live: bool) {
@@ -343,6 +362,14 @@ impl Model {
 
     pub fn group(&self, id: &str) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
+    }
+
+    fn room_in_group(&self, id: &str, uuid: &str) -> Option<&Room> {
+        self.group(id)?.rooms.iter().find(|r| r.uuid == uuid)
+    }
+
+    pub(crate) fn leads_group(&self, uuid: &str) -> bool {
+        self.group(uuid).is_some_and(|group| group.rooms.len() > 1)
     }
 
     pub fn rooms(&self) -> impl Iterator<Item = &Room> {
@@ -648,6 +675,33 @@ struct Fade {
     dropped: bool,
 }
 
+impl Fade {
+    /// Check membership just before each write. Another room may have
+    /// moved while the previous player was answering.
+    fn volumes_to_restore(
+        &self,
+        model: &Mutex<Model>,
+        id: &str,
+    ) -> impl Iterator<Item = (&str, String, u8)> {
+        self.rooms.iter().filter_map(move |(uuid, volume)| {
+            let model = model.lock().ok()?;
+            let room = model.room_in_group(id, uuid)?;
+            Some((uuid.as_str(), room.ip.clone(), *volume))
+        })
+    }
+}
+
+/// A group volume command names its coordinator, also one of the rooms.
+fn stop_fade(fades: &mut HashMap<String, Fade>, model: &Mutex<Model>, uuid: &str) {
+    if let Ok(model) = model.lock() {
+        for (id, fade) in fades {
+            if model.room_in_group(id, uuid).is_some() {
+                fade.dropped = true;
+            }
+        }
+    }
+}
+
 /// What a sleeping group's fade does next.
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -656,7 +710,7 @@ enum Step {
     Start,
     /// Set the group's volume lower.
     Lower(u8),
-    /// The user turned it up: leave it as it is from now on.
+    /// The user changed the volume by hand.
     Drop,
     /// The fade ended after the user took over: nothing to give back.
     Forget,
@@ -676,7 +730,7 @@ fn fade_step(fade: Option<&Fade>, left: Option<u32>, playing: bool, volume: u8, 
         (false, true) => Step::Forget,
         (false, false) => Step::Restore,
         (true, true) => Step::Wait,
-        (true, false) if volume > fade.last.saturating_add(2) => Step::Drop,
+        (true, false) if volume < fade.last || volume > fade.last.saturating_add(2) => Step::Drop,
         (true, false) => {
             let target = faded(fade.from, left.unwrap_or(0));
             if target < fade.last {
@@ -924,10 +978,10 @@ impl Worker {
                     );
                 }
                 Step::Lower(target) => {
-                    if let Some(fade) = self.fades.get_mut(&id) {
-                        fade.last = target;
-                    }
                     if self.client.set_group_volume(&ip, target).is_ok() {
+                        if let Some(fade) = self.fades.get_mut(&id) {
+                            fade.last = target;
+                        }
                         self.with_model(|m| {
                             m.hold(format!("gvol:{id}"));
                             if let Some(g) = group(m, &id) {
@@ -945,14 +999,14 @@ impl Worker {
                     self.fades.remove(&id);
                 }
                 Step::Restore => {
-                    let rooms = self.fades.remove(&id).map(|f| f.rooms).unwrap_or_default();
-                    for (uuid, volume) in rooms {
-                        if let Some(ip) = self.ip_of(&uuid)
-                            && self.client.set_volume(&ip, volume).is_ok()
-                        {
+                    let Some(fade) = self.fades.remove(&id) else {
+                        continue;
+                    };
+                    for (uuid, ip, volume) in fade.volumes_to_restore(&self.model, &id) {
+                        if self.client.set_volume(&ip, volume).is_ok() {
                             self.with_model(|m| {
                                 m.hold(format!("vol:{uuid}"));
-                                edit_room(m, &uuid, |r| r.volume = volume);
+                                edit_room(m, uuid, |r| r.volume = volume);
                             });
                         }
                     }
@@ -1288,6 +1342,7 @@ impl Worker {
         let favorites = self.client.browse(&seed, "FV:2", 500);
         let playlists = self.client.browse(&seed, "SQ:", 500);
         self.with_model(|model| {
+            model.library_read = true;
             if let Ok(favorites) = favorites {
                 model.favorites = Arc::new(favorites);
                 // The heart's change is now the players' own list.
@@ -1324,17 +1379,23 @@ impl Worker {
         if !stale {
             return;
         }
-        self.queue_key = (focus.clone(), track, Some(Instant::now()));
-        if let Ok(items) = self.client.browse(&ip, "Q:0", QUEUE_READ) {
-            let items: Vec<Item> = items
-                .into_iter()
-                .map(|mut item| {
-                    item.art = item.art.map(|art| absolute(&art, &ip));
-                    item
-                })
-                .collect();
-            self.with_model(|m| m.queue = (focus, Arc::new(items)));
+        let mut result = self.client.browse(&ip, "Q:0", QUEUE_READ);
+        if let Ok(items) = &mut result {
+            for item in items {
+                item.art = item.art.take().map(|art| absolute(&art, &ip));
+            }
         }
+        // Retry after an edit on the next poll, then at the usual interval.
+        let at = (!force || result.is_ok()).then(Instant::now);
+        self.queue_key = (focus.clone(), track, at);
+        self.with_model(|m| m.set_queue(focus, result));
+    }
+
+    fn queue_edited(&mut self, id: &str) {
+        self.refresh_queue(true);
+        self.with_model(|m| {
+            m.pending.remove(&format!("queue:{id}"));
+        });
     }
 
     fn apply(&mut self, command: Command) {
@@ -1359,8 +1420,8 @@ impl Worker {
                 }
             }),
             Err(error) => {
-                // The players said no: drop what was shown ahead of them
-                // and read them again, so the screen shows what is.
+                // Read the queue before releasing any pending edit.
+                self.refresh_queue(true);
                 self.with_model(|m| {
                     if let Some(key) = &key {
                         m.pending.remove(key);
@@ -1385,7 +1446,6 @@ impl Worker {
                 }
                 self.last_topology = None;
                 self.last_favorites = None;
-                self.refresh_queue(true);
                 self.fail(error);
             }
         }
@@ -1408,6 +1468,7 @@ impl Worker {
                 self.last_settings.remove(&id);
             }
             Command::Refresh => {
+                self.queue_key.2 = None;
                 self.last_topology = None;
                 self.last_favorites = None;
                 self.last_light.clear();
@@ -1483,12 +1544,14 @@ impl Worker {
             }
             Command::Volume(uuid, volume) => {
                 self.client.set_volume(&ip(self, &uuid)?, volume)?;
+                stop_fade(&mut self.fades, &self.model, &uuid);
             }
             Command::Mute(uuid, mute) => {
                 self.client.set_mute(&ip(self, &uuid)?, mute)?;
             }
             Command::GroupVolume(id, volume) => {
                 self.client.set_group_volume(&ip(self, &id)?, volume)?;
+                stop_fade(&mut self.fades, &self.model, &id);
                 // The rooms move with the group; read them back soon.
                 self.last_light.remove(&id);
             }
@@ -1564,10 +1627,7 @@ impl Worker {
                 let after = if next { self.playing_track(&id) } else { None };
                 self.client
                     .enqueue(&ip(self, &id)?, &item.uri, &item.metadata, after)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::Join(uuid, coordinator) => {
                 self.regroup_soon();
@@ -1598,17 +1658,11 @@ impl Worker {
             Command::Transfer(id, to, others) => self.transfer(&id, &to, &others)?,
             Command::RemoveTrack(id, track) => {
                 self.client.remove_from_queue(&ip(self, &id)?, track)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::MoveTrack(id, track, before) => {
                 self.client.move_in_queue(&ip(self, &id)?, track, before)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::SaveQueue(id, title) => {
                 self.client.save_queue(&ip(self, &id)?, &title)?;
@@ -1617,10 +1671,7 @@ impl Worker {
             }
             Command::ClearQueue(id) => {
                 self.client.clear_queue(&ip(self, &id)?)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::AddFavorite(id, item) => {
                 self.client
@@ -1829,9 +1880,14 @@ fn predict(model: &mut Model, command: &Command) {
             model.hold("topology".to_string());
             edit_room(model, uuid, |r| r.name = to.clone());
         }
-        Command::Transfer(id, to, _) => transfer(model, id, to),
-        Command::Join(uuid, coordinator) => move_room(model, uuid, Some(coordinator)),
-        Command::Leave(uuid) => move_room(model, uuid, None),
+        Command::Transfer(id, to, _) => {
+            model.hold("topology".to_string());
+            if !model.leads_group(to) {
+                model.transfer(id, to);
+            }
+        }
+        Command::Join(uuid, coordinator) => predict_move(model, uuid, Some(coordinator)),
+        Command::Leave(uuid) => predict_move(model, uuid, None),
         Command::Enqueue(id, ..) | Command::RemoveTrack(id, _) => {
             model.ask(format!("queue:{id}"), id, None);
         }
@@ -1988,22 +2044,15 @@ fn edit_audio(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Audio)) {
 
 /// Moves a room into a group, or into a group of its own, before the
 /// players confirm it.
-fn move_room(model: &mut Model, uuid: &str, into: Option<&str>) {
+fn predict_move(model: &mut Model, uuid: &str, into: Option<&str>) {
     model.hold("topology".to_string());
     model.moves.insert(
         uuid.to_string(),
         (into.unwrap_or(uuid).to_string(), Instant::now()),
     );
-    let Some(room) = model.rooms().find(|r| r.uuid == uuid).cloned() else {
-        return;
-    };
-    for group in &mut model.groups {
-        group.rooms.retain(|r| r.uuid != uuid);
-    }
-    model.groups.retain(|g| !g.rooms.is_empty());
-    match into.and_then(|id| group(model, id)) {
-        Some(group) => group.rooms.push(room),
-        None => model.groups.push(Group::alone(room)),
+    // Only the players know which room will lead the group left behind.
+    if !model.leads_group(uuid) {
+        model.move_room(uuid, into);
     }
 }
 
@@ -2019,32 +2068,52 @@ fn behind(topology: &[TopologyGroup], moves: &HashMap<String, (String, Instant)>
     })
 }
 
-/// What plays in a group shows in the room it moves to, alone; the
-/// group's other rooms each stand alone.
-fn transfer(model: &mut Model, id: &str, to: &str) {
-    let Some(source) = model.group(id).cloned() else {
-        return;
-    };
-    let Some(room) = model.rooms().find(|r| r.uuid == to).cloned() else {
-        return;
-    };
-    model.hold("topology".to_string());
-    for group in &mut model.groups {
-        group
-            .rooms
-            .retain(|r| r.uuid != to && !source.rooms.iter().any(|s| s.uuid == r.uuid));
+impl Model {
+    fn take_room(&mut self, uuid: &str) -> Option<Room> {
+        let (group, at) = self.groups.iter_mut().find_map(|group| {
+            let at = group.rooms.iter().position(|r| r.uuid == uuid)?;
+            Some((group, at))
+        })?;
+        let room = group.rooms.remove(at);
+        if group.rooms.is_empty() {
+            self.groups.retain(|g| !g.rooms.is_empty());
+        } else if group.id == uuid {
+            // The demo lets the next room take over.
+            group.id = group.rooms[0].uuid.clone();
+        }
+        Some(room)
     }
-    model.groups.retain(|g| !g.rooms.is_empty());
-    for left in source.rooms.iter().filter(|r| r.uuid != to) {
-        model.groups.push(Group::alone(left.clone()));
+
+    pub(crate) fn move_room(&mut self, uuid: &str, into: Option<&str>) {
+        let Some(room) = self.take_room(uuid) else {
+            return;
+        };
+        match into.and_then(|id| group(self, id)) {
+            Some(group) => group.rooms.push(room),
+            None => self.groups.push(Group::alone(room)),
+        }
     }
-    model.groups.push(Group {
-        id: to.to_string(),
-        volume: room.volume,
-        rooms: vec![room],
-        sleep: None,
-        ..source
-    });
+
+    /// The destination takes the music. The other rooms each stand alone.
+    pub(crate) fn transfer(&mut self, id: &str, to: &str) {
+        let Some(source) = self.group(id).cloned() else {
+            return;
+        };
+        let Some(room) = self.take_room(to) else {
+            return;
+        };
+        self.groups.retain(|g| g.id != id);
+        for left in source.rooms.iter().filter(|r| r.uuid != to) {
+            self.groups.push(Group::alone(left.clone()));
+        }
+        self.groups.push(Group {
+            id: to.to_string(),
+            volume: room.volume,
+            rooms: vec![room],
+            sleep: None,
+            ..source
+        });
+    }
 }
 
 /// Each room of a group, by UUID and address.
@@ -2552,6 +2621,42 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_coordinator_waits_for_the_players_to_name_its_successor() {
+        let mut model = house();
+        let join = Command::Join("g".into(), "salon".into());
+        predict(&mut model, &join);
+        assert!(model.moving("g"));
+        assert_eq!(rooms_of(&model, "g"), ["Bureau", "Cuisine"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon"]);
+        assert!(!behind(
+            &topology(&[&["cuisine"], &["salon", "g"]]),
+            &model.moves
+        ));
+
+        crate::demo::respond(&mut model, &join);
+        assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon", "Bureau"]);
+        assert!(model.group("g").is_none());
+    }
+
+    #[test]
+    fn a_transfer_to_another_coordinator_keeps_group_ids_unique() {
+        let mut model = house();
+        model.groups[1].now.title = "Musique".into();
+        let transfer = Command::Transfer("salon".into(), "g".into(), vec![]);
+        predict(&mut model, &transfer);
+        assert_eq!(model.groups.len(), 2);
+        assert_eq!(rooms_of(&model, "g"), ["Bureau", "Cuisine"]);
+        assert_eq!(model.group("salon").unwrap().now.title, "Musique");
+
+        crate::demo::respond(&mut model, &transfer);
+        assert_eq!(rooms_of(&model, "g"), ["Bureau"]);
+        assert_eq!(model.group("g").unwrap().now.title, "Musique");
+        assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon"]);
+    }
+
+    #[test]
     fn a_transfer_shows_the_music_in_the_room_alone() {
         let mut model = house();
         predict(
@@ -2718,6 +2823,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_queue_read_blocks_old_positions_until_the_next_read() {
+        let mut model = one_group();
+        let track = |title: &str| Item {
+            title: title.into(),
+            ..Item::default()
+        };
+        model.set_queue("g".into(), Ok(vec![track("A"), track("B"), track("C")]));
+        let remove = Command::RemoveTrack("g".into(), 2);
+        assert!(model.accepts(&remove));
+        predict(&mut model, &remove);
+        assert!(!model.accepts(&remove));
+        model.set_queue("g".into(), Err("timeout".into()));
+        model.pending.remove("queue:g");
+        assert!(model.queue.1.is_empty());
+        assert!(!model.accepts(&remove));
+        assert!(!model.accepts(&Command::MoveTrack("g".into(), 2, 1)));
+        assert!(!model.accepts(&Command::PlayTrack("g".into(), 2)));
+        model.set_queue("g".into(), Ok(vec![track("A"), track("C")]));
+        assert_eq!(model.queue.1[1].title, "C");
+        assert!(model.accepts(&remove));
+    }
+
+    #[test]
     fn queue_edits_wait_on_the_group_they_touch() {
         let mut model = one_group();
         predict(&mut model, &Command::RemoveTrack("g".into(), 3));
@@ -2795,6 +2923,49 @@ mod tests {
             fade_step(Some(&fade(15, true)), Some(0), false, 25, true),
             Step::Forget
         );
+    }
+
+    #[test]
+    fn lowering_the_volume_by_hand_stops_the_fade() {
+        let fade = Fade {
+            from: 30,
+            last: 15,
+            rooms: vec![("g".into(), 30), ("cuisine".into(), 20)],
+            dropped: false,
+        };
+        assert_eq!(fade_step(Some(&fade), Some(56), true, 3, true), Step::Drop);
+        assert_eq!(fade_step(Some(&fade), Some(56), true, 14, true), Step::Drop);
+        let mut fades = HashMap::from([("g".into(), fade)]);
+        stop_fade(&mut fades, &Mutex::new(house()), "cuisine");
+        assert_eq!(
+            fade_step(fades.get("g"), Some(4), true, 15, true),
+            Step::Wait
+        );
+        assert_eq!(
+            fade_step(fades.get("g"), None, false, 15, true),
+            Step::Forget
+        );
+    }
+
+    #[test]
+    fn a_fade_follows_the_current_group_when_rooms_change() {
+        let mut model = house();
+        let fade = Fade {
+            from: 30,
+            last: 15,
+            rooms: vec![("g".into(), 30), ("cuisine".into(), 20)],
+            dropped: false,
+        };
+        let mut fades = HashMap::from([("g".into(), fade)]);
+        model.move_room("cuisine", None);
+        model.move_room("salon", Some("g"));
+        let model = Mutex::new(model);
+        let restore: Vec<_> = fades["g"].volumes_to_restore(&model, "g").collect();
+        assert_eq!(restore, [("g", "10.0.0.2".into(), 30)]);
+        stop_fade(&mut fades, &model, "cuisine");
+        assert!(!fades["g"].dropped);
+        stop_fade(&mut fades, &model, "salon");
+        assert!(fades["g"].dropped);
     }
 
     #[test]

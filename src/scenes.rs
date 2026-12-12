@@ -38,10 +38,8 @@ impl Scene {
             .join(" · ")
     }
 
-    /// What sets the house to this scene: the leading room out of any
-    /// group it joined, the rooms that are not in the scene out of its
-    /// group, the others in, then each room's volume.
-    pub fn commands(&self, groups: &[Group]) -> Vec<Command> {
+    /// The first available room leads the scene. Regroup before setting volumes.
+    pub fn commands(&self, groups: &[Group]) -> Option<(String, Vec<Command>)> {
         let rooms: Vec<&(String, u8)> = self
             .rooms
             .iter()
@@ -52,9 +50,7 @@ impl Scene {
                     .any(|r| r.uuid == *uuid)
             })
             .collect();
-        let Some((lead, _)) = rooms.first() else {
-            return Vec::new();
-        };
+        let (lead, _) = *rooms.first()?;
         let in_scene = |uuid: &str| rooms.iter().any(|(u, _)| u == uuid);
         let mut commands = Vec::new();
         let mut together: Vec<&str> = vec![lead];
@@ -81,7 +77,7 @@ impl Scene {
         for (uuid, volume) in rooms {
             commands.push(Command::Volume(uuid.clone(), *volume));
         }
-        commands
+        Some((lead.clone(), commands))
     }
 }
 
@@ -190,7 +186,10 @@ mod tests {
     fn a_scene_regroups_the_house_and_sets_each_volume() {
         // a leads b and c; d plays alone. The scene wants a with d.
         let groups = [group(&["a", "b", "c"]), group(&["d"])];
-        let commands = scene(&[("a", 25), ("d", 18), ("c", 12)]).commands(&groups);
+        let (lead, commands) = scene(&[("a", 25), ("d", 18), ("c", 12)])
+            .commands(&groups)
+            .unwrap();
+        assert_eq!(lead, "a");
         assert_eq!(
             said(&commands),
             ["leave b", "join d a", "vol a 25", "vol d 18", "vol c 12"]
@@ -200,7 +199,8 @@ mod tests {
     #[test]
     fn a_leading_room_inside_another_group_leaves_it_first() {
         let groups = [group(&["a", "b"])];
-        let commands = scene(&[("b", 20), ("a", 30)]).commands(&groups);
+        let (lead, commands) = scene(&[("b", 20), ("a", 30)]).commands(&groups).unwrap();
+        assert_eq!(lead, "b");
         assert_eq!(
             said(&commands),
             ["leave b", "join a b", "vol b 20", "vol a 30"]
@@ -210,11 +210,20 @@ mod tests {
     #[test]
     fn rooms_gone_from_the_house_are_skipped() {
         let groups = [group(&["a"])];
-        assert_eq!(
-            said(&scene(&[("x", 5), ("a", 9)]).commands(&groups)),
-            ["vol a 9"]
-        );
-        assert!(scene(&[("x", 5)]).commands(&groups).is_empty());
+        let (lead, commands) = scene(&[("x", 5), ("a", 9)]).commands(&groups).unwrap();
+        assert_eq!(lead, "a");
+        assert_eq!(said(&commands), ["vol a 9"]);
+        assert!(scene(&[("x", 5)]).commands(&groups).is_none());
+    }
+
+    #[test]
+    fn the_selected_room_leads_the_remaining_scene_in_saved_order() {
+        let groups = [group(&["a"]), group(&["b"]), group(&["c"])];
+        let (lead, commands) = scene(&[("x", 5), ("c", 30), ("b", 20)])
+            .commands(&groups)
+            .unwrap();
+        assert_eq!(lead, "c");
+        assert_eq!(said(&commands), ["join b c", "vol c 30", "vol b 20"]);
     }
 
     #[test]

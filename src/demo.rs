@@ -354,6 +354,7 @@ pub fn model() -> Model {
     Model {
         status: crate::engine::Status::Ready,
         groups,
+        library_read: true,
         favorites: Arc::new(favorites()),
         playlists: Arc::new(playlists()),
         queue,
@@ -544,18 +545,13 @@ pub fn respond(model: &mut Model, command: &Command) {
         }
         Command::Join(room, target) => {
             model.moves.remove(room);
-            if let Some(moved) = take_room(model, room)
-                && let Some(group) = model.groups.iter_mut().find(|g| &g.id == target)
-            {
-                group.rooms.push(moved);
-            }
+            model.move_room(room, Some(target));
         }
         Command::Leave(room) => {
             model.moves.remove(room);
-            if let Some(moved) = take_room(model, room) {
-                model.groups.push(Group::alone(moved));
-            }
+            model.move_room(room, None);
         }
+        Command::Transfer(id, to, _) if model.leads_group(to) => model.transfer(id, to),
         _ => {}
     }
 }
@@ -581,23 +577,6 @@ fn step(model: &mut Model, id: &str, by: i64) {
         set_now(model, id, from_album(index, track, 0));
     }
     model.pending.remove(&format!("track:{id}"));
-}
-
-/// Takes a room out of its group; a group left empty goes.
-fn take_room(model: &mut Model, uuid: &str) -> Option<Room> {
-    let group = model
-        .groups
-        .iter_mut()
-        .find(|g| g.rooms.iter().any(|r| r.uuid == uuid))?;
-    let at = group.rooms.iter().position(|r| r.uuid == uuid)?;
-    let room = group.rooms.remove(at);
-    if group.rooms.is_empty() {
-        model.groups.retain(|g| !g.rooms.is_empty());
-    } else if group.id == uuid {
-        // The group follows its new first room, as Sonos names it.
-        group.id = group.rooms[0].uuid.clone();
-    }
-    Some(room)
 }
 
 #[cfg(test)]
