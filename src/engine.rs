@@ -364,6 +364,10 @@ impl Model {
         self.groups.iter().find(|g| g.id == id)
     }
 
+    fn room_in_group(&self, id: &str, uuid: &str) -> Option<&Room> {
+        self.group(id)?.rooms.iter().find(|r| r.uuid == uuid)
+    }
+
     pub(crate) fn leads_group(&self, uuid: &str) -> bool {
         self.group(uuid).is_some_and(|group| group.rooms.len() > 1)
     }
@@ -671,11 +675,29 @@ struct Fade {
     dropped: bool,
 }
 
+impl Fade {
+    /// Check membership just before each write. Another room may have
+    /// moved while the previous player was answering.
+    fn volumes_to_restore(
+        &self,
+        model: &Mutex<Model>,
+        id: &str,
+    ) -> impl Iterator<Item = (&str, String, u8)> {
+        self.rooms.iter().filter_map(move |(uuid, volume)| {
+            let model = model.lock().ok()?;
+            let room = model.room_in_group(id, uuid)?;
+            Some((uuid.as_str(), room.ip.clone(), *volume))
+        })
+    }
+}
+
 /// A group volume command names its coordinator, also one of the rooms.
-fn stop_fade(fades: &mut HashMap<String, Fade>, uuid: &str) {
-    for fade in fades.values_mut() {
-        if fade.rooms.iter().any(|(room, _)| room == uuid) {
-            fade.dropped = true;
+fn stop_fade(fades: &mut HashMap<String, Fade>, model: &Mutex<Model>, uuid: &str) {
+    if let Ok(model) = model.lock() {
+        for (id, fade) in fades {
+            if model.room_in_group(id, uuid).is_some() {
+                fade.dropped = true;
+            }
         }
     }
 }
@@ -977,14 +999,14 @@ impl Worker {
                     self.fades.remove(&id);
                 }
                 Step::Restore => {
-                    let rooms = self.fades.remove(&id).map(|f| f.rooms).unwrap_or_default();
-                    for (uuid, volume) in rooms {
-                        if let Some(ip) = self.ip_of(&uuid)
-                            && self.client.set_volume(&ip, volume).is_ok()
-                        {
+                    let Some(fade) = self.fades.remove(&id) else {
+                        continue;
+                    };
+                    for (uuid, ip, volume) in fade.volumes_to_restore(&self.model, &id) {
+                        if self.client.set_volume(&ip, volume).is_ok() {
                             self.with_model(|m| {
                                 m.hold(format!("vol:{uuid}"));
-                                edit_room(m, &uuid, |r| r.volume = volume);
+                                edit_room(m, uuid, |r| r.volume = volume);
                             });
                         }
                     }
@@ -1522,14 +1544,14 @@ impl Worker {
             }
             Command::Volume(uuid, volume) => {
                 self.client.set_volume(&ip(self, &uuid)?, volume)?;
-                stop_fade(&mut self.fades, &uuid);
+                stop_fade(&mut self.fades, &self.model, &uuid);
             }
             Command::Mute(uuid, mute) => {
                 self.client.set_mute(&ip(self, &uuid)?, mute)?;
             }
             Command::GroupVolume(id, volume) => {
                 self.client.set_group_volume(&ip(self, &id)?, volume)?;
-                stop_fade(&mut self.fades, &id);
+                stop_fade(&mut self.fades, &self.model, &id);
                 // The rooms move with the group; read them back soon.
                 self.last_light.remove(&id);
             }
@@ -2914,7 +2936,7 @@ mod tests {
         assert_eq!(fade_step(Some(&fade), Some(56), true, 3, true), Step::Drop);
         assert_eq!(fade_step(Some(&fade), Some(56), true, 14, true), Step::Drop);
         let mut fades = HashMap::from([("g".into(), fade)]);
-        stop_fade(&mut fades, "cuisine");
+        stop_fade(&mut fades, &Mutex::new(house()), "cuisine");
         assert_eq!(
             fade_step(fades.get("g"), Some(4), true, 15, true),
             Step::Wait
@@ -2923,6 +2945,27 @@ mod tests {
             fade_step(fades.get("g"), None, false, 15, true),
             Step::Forget
         );
+    }
+
+    #[test]
+    fn a_fade_follows_the_current_group_when_rooms_change() {
+        let mut model = house();
+        let fade = Fade {
+            from: 30,
+            last: 15,
+            rooms: vec![("g".into(), 30), ("cuisine".into(), 20)],
+            dropped: false,
+        };
+        let mut fades = HashMap::from([("g".into(), fade)]);
+        model.move_room("cuisine", None);
+        model.move_room("salon", Some("g"));
+        let model = Mutex::new(model);
+        let restore: Vec<_> = fades["g"].volumes_to_restore(&model, "g").collect();
+        assert_eq!(restore, [("g", "10.0.0.2".into(), 30)]);
+        stop_fade(&mut fades, &model, "cuisine");
+        assert!(!fades["g"].dropped);
+        stop_fade(&mut fades, &model, "salon");
+        assert!(fades["g"].dropped);
     }
 
     #[test]
