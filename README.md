@@ -33,7 +33,7 @@ Ondes next to the Sonos app for Mac. In bold, what Ondes does better.
 | Rename a room | **Yes** | No, mobile app only |
 | Scenes (rooms and volumes saved under a name) | **Yes** | No |
 | **Playback** | | |
-| Sleep timer | **Yes, with an optional fade** | Yes |
+| Sleep timer | **Yes, with an optional fade that stops when you adjust the volume in Ondes** | Yes |
 | Stream format (codec, Hi-Res, Dolby Atmos) | **When it is certain, radios and TV included** | No |
 | Alarms | No | Yes |
 | **Music** | | |

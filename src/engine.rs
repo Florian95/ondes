@@ -655,6 +655,15 @@ struct Fade {
     dropped: bool,
 }
 
+/// A group volume command names its coordinator, also one of the rooms.
+fn stop_fade(fades: &mut HashMap<String, Fade>, uuid: &str) {
+    for fade in fades.values_mut() {
+        if fade.rooms.iter().any(|(room, _)| room == uuid) {
+            fade.dropped = true;
+        }
+    }
+}
+
 /// What a sleeping group's fade does next.
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -663,7 +672,7 @@ enum Step {
     Start,
     /// Set the group's volume lower.
     Lower(u8),
-    /// The user turned it up: leave it as it is from now on.
+    /// The user changed the volume by hand.
     Drop,
     /// The fade ended after the user took over: nothing to give back.
     Forget,
@@ -683,7 +692,7 @@ fn fade_step(fade: Option<&Fade>, left: Option<u32>, playing: bool, volume: u8, 
         (false, true) => Step::Forget,
         (false, false) => Step::Restore,
         (true, true) => Step::Wait,
-        (true, false) if volume > fade.last.saturating_add(2) => Step::Drop,
+        (true, false) if volume < fade.last || volume > fade.last.saturating_add(2) => Step::Drop,
         (true, false) => {
             let target = faded(fade.from, left.unwrap_or(0));
             if target < fade.last {
@@ -931,10 +940,10 @@ impl Worker {
                     );
                 }
                 Step::Lower(target) => {
-                    if let Some(fade) = self.fades.get_mut(&id) {
-                        fade.last = target;
-                    }
                     if self.client.set_group_volume(&ip, target).is_ok() {
+                        if let Some(fade) = self.fades.get_mut(&id) {
+                            fade.last = target;
+                        }
                         self.with_model(|m| {
                             m.hold(format!("gvol:{id}"));
                             if let Some(g) = group(m, &id) {
@@ -1491,12 +1500,14 @@ impl Worker {
             }
             Command::Volume(uuid, volume) => {
                 self.client.set_volume(&ip(self, &uuid)?, volume)?;
+                stop_fade(&mut self.fades, &uuid);
             }
             Command::Mute(uuid, mute) => {
                 self.client.set_mute(&ip(self, &uuid)?, mute)?;
             }
             Command::GroupVolume(id, volume) => {
                 self.client.set_group_volume(&ip(self, &id)?, volume)?;
+                stop_fade(&mut self.fades, &id);
                 // The rooms move with the group; read them back soon.
                 self.last_light.remove(&id);
             }
@@ -2855,6 +2866,28 @@ mod tests {
         );
         assert_eq!(
             fade_step(Some(&fade(15, true)), Some(0), false, 25, true),
+            Step::Forget
+        );
+    }
+
+    #[test]
+    fn lowering_the_volume_by_hand_stops_the_fade() {
+        let fade = Fade {
+            from: 30,
+            last: 15,
+            rooms: vec![("g".into(), 30), ("cuisine".into(), 20)],
+            dropped: false,
+        };
+        assert_eq!(fade_step(Some(&fade), Some(56), true, 3, true), Step::Drop);
+        assert_eq!(fade_step(Some(&fade), Some(56), true, 14, true), Step::Drop);
+        let mut fades = HashMap::from([("g".into(), fade)]);
+        stop_fade(&mut fades, "cuisine");
+        assert_eq!(
+            fade_step(fades.get("g"), Some(4), true, 15, true),
+            Step::Wait
+        );
+        assert_eq!(
+            fade_step(fades.get("g"), None, false, 15, true),
             Step::Forget
         );
     }
