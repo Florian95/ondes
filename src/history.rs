@@ -133,6 +133,13 @@ impl Entry {
         (self.title == "Up next" && self.album == "DJ") || self.title.starts_with("ZPSTR_")
     }
 
+    fn with_current_rooms(&self, renames: &[Rename]) -> Self {
+        Self {
+            room: renamed_room(&self.room, self.at, renames),
+            ..self.clone()
+        }
+    }
+
     /// The same thing heard in the same room, so a restart or a pause
     /// does not write it twice.
     fn repeats(&self, other: &Self) -> bool {
@@ -318,11 +325,14 @@ impl Forgotten {
 
     /// Whether an entry, its rooms by today's names, is this listening,
     /// as this Mac or another one noted it.
-    fn covers(&self, entry: &Entry) -> bool {
+    fn covers(&self, entry: &Entry, renames: &[Rename]) -> bool {
+        if (entry.at - self.at).abs() > SAME_LISTENING {
+            return false;
+        }
         Entry {
             at: self.at,
             heard: self.heard,
-            room: self.room.clone(),
+            room: renamed_room(&self.room, self.at, renames),
             title: self.title.clone(),
             artist: self.artist.clone(),
             album: String::new(),
@@ -330,7 +340,6 @@ impl Forgotten {
             uri: String::new(),
         }
         .same_listening(entry)
-            && (entry.at - self.at).abs() <= SAME_LISTENING
     }
 }
 
@@ -592,6 +601,10 @@ impl Store {
         let reloaded = self.reload();
         let renamed = self.sync_renames();
         let forgotten = self.sync_forgotten();
+        if renamed || forgotten {
+            self.drop_forgotten();
+            self.merge();
+        }
         self.sync_shared() || reloaded || renamed || forgotten
     }
 
@@ -608,9 +621,6 @@ impl Store {
         if took || they_lack {
             self.save_renames();
         }
-        if took {
-            self.merge();
-        }
         took
     }
 
@@ -623,10 +633,6 @@ impl Store {
         let (took, they_lack) = take_missing(&mut self.forgotten, &theirs);
         if took || they_lack {
             self.save_forgotten();
-        }
-        if took {
-            self.drop_forgotten();
-            self.merge();
         }
         took
     }
@@ -749,17 +755,12 @@ impl Store {
     /// The rooms by today's names, whenever an entry was noted.
     fn merge(&mut self) {
         let renames = &self.renames;
-        let today = |e: &Entry| Entry {
-            room: renamed_room(&e.room, e.at, renames),
-            ..e.clone()
-        };
-        let forgotten = &self.forgotten;
-        let kept = |e: &Entry| !forgotten.iter().any(|f| f.covers(e));
+        let kept = |e: &Entry| !self.forgotten.iter().any(|f| f.covers(e, renames));
         let mut lists: Vec<(usize, Entry)> = self
             .own
             .iter()
             .rev()
-            .map(|e| (0, today(e)))
+            .map(|e| (0, e.with_current_rooms(renames)))
             .filter(|(_, e)| kept(e))
             .collect();
         if let Some(shared) = &self.shared {
@@ -768,7 +769,7 @@ impl Store {
                     entries
                         .iter()
                         .filter(|e| e.at > shared.emptied && e.at > self.hidden)
-                        .map(|e| (mac + 1, today(e)))
+                        .map(|e| (mac + 1, e.with_current_rooms(renames)))
                         .filter(|(_, e)| kept(e)),
                 );
             }
@@ -785,6 +786,7 @@ impl Store {
             to: to.to_string(),
         });
         self.save_renames();
+        self.drop_forgotten();
         self.merge();
     }
 
@@ -800,15 +802,15 @@ impl Store {
 
     /// Takes what was forgotten out of this Mac's file.
     fn drop_forgotten(&mut self) {
+        if self.forgotten.is_empty() {
+            return;
+        }
         let renames = &self.renames;
         let forgotten = &self.forgotten;
         let before = self.own.len();
         self.own.retain(|e| {
-            let today = Entry {
-                room: renamed_room(&e.room, e.at, renames),
-                ..e.clone()
-            };
-            !forgotten.iter().any(|f| f.covers(&today))
+            let today = e.with_current_rooms(renames);
+            !forgotten.iter().any(|f| f.covers(&today, renames))
         });
         if self.own.len() != before {
             self.save();
@@ -863,12 +865,16 @@ impl Store {
     /// Adds an entry unless it repeats the last one of its room and
     /// kind, noted here or on another Mac. Returns whether it was added.
     pub fn note(&mut self, entry: Entry) -> bool {
+        let today = entry.with_current_rooms(&self.renames);
         let last = self
             .entries
             .iter()
-            .find(|e| e.room == entry.room && e.heard == entry.heard);
-        let forgotten = self.forgotten.iter().any(|f| f.covers(&entry));
-        if entry.noise() || forgotten || last.is_some_and(|last| last.repeats(&entry)) {
+            .find(|e| e.room == today.room && e.heard == today.heard);
+        let forgotten = self
+            .forgotten
+            .iter()
+            .any(|f| f.covers(&today, &self.renames));
+        if entry.noise() || forgotten || last.is_some_and(|last| last.repeats(&today)) {
             return false;
         }
         let line = entry.line();
@@ -1189,6 +1195,39 @@ mod tests {
         a.renamed(2_000, "Bureau", "Atelier");
         assert!(b.sync());
         assert_eq!(b.entries[0].room, "Atelier");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shared_deletion_survives_a_rename_before_the_next_sync() {
+        let dir = std::env::temp_dir().join(format!("ondes-retire-renomme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = Store::new(None, vec![]);
+        let mut b = Store::new(None, vec![]);
+        a.share(Some(dir.clone()), "Mac A");
+        b.share(Some(dir.clone()), "Mac B");
+        b.note(track(1_000, "Salon", "Ruckus"));
+        a.sync();
+        a.forget(&a.entries[0].clone());
+        a.renamed(2_000, "Salon", "Bureau");
+        assert!(a.entries.is_empty());
+        b.sync();
+        assert!(b.entries.is_empty());
+        assert!(read(&dir.join(mac_file("Mac B"))).is_empty());
+        assert!(b.note(track(2_100, "Bureau", "Ruckus")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_rename_also_removes_the_local_copy() {
+        let dir = std::env::temp_dir().join(format!("ondes-retire-tard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new(Some(dir.join("historique.tsv")), vec![]);
+        store.note(track(1_000, "Salon", "Ruckus"));
+        store.forget(&track(1_000, "Bureau", "Ruckus"));
+        store.renamed(1_050, "Salon", "Bureau");
+        assert!(read_back(&dir).is_empty());
+        assert!(!store.note(track(1_060, "Salon", "Ruckus")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
