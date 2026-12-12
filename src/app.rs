@@ -605,14 +605,14 @@ impl App {
             ));
             return;
         }
-        let lead = scene.rooms.first().map(|(uuid, _)| uuid.clone());
-        for command in scene.commands(&self.model.groups) {
+        let Some((lead, commands)) = scene.commands(&self.model.groups) else {
+            return;
+        };
+        for command in commands {
             self.engine.send(command);
         }
-        if let Some(lead) = lead.filter(|l| self.model.rooms().any(|r| r.uuid == *l)) {
-            self.select(lead);
-            self.view = View::Playing;
-        }
+        self.select(lead);
+        self.view = View::Playing;
     }
 
     /// Keeps the group on screen as a scene under `name`, in place of a

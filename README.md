@@ -89,8 +89,8 @@ and in the Sonos app for Mac 17.2.5.
 You can add a music service from the Services view even if you have no
 Sonos favorites yet. Playback uses the account linked to your speakers.
 
-When a sleep fade ends, Ondes restores the volume only in rooms that
-are still in the group.
+A scene selects the first available room in its saved order. When a sleep
+fade ends, Ondes restores the volume only in rooms still in the group.
 
 If Ondes loses contact with a speaker while updating the queue, it waits
 for the current track list before you can edit it again.
