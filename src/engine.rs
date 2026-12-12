@@ -333,7 +333,23 @@ impl Model {
     /// Whether `command` can go now: one for the players waits for them
     /// to answer again rather than failing slowly on each.
     pub fn accepts(&self, command: &Command) -> bool {
+        if let Command::RemoveTrack(id, _) | Command::MoveTrack(id, ..) | Command::PlayTrack(id, _) =
+            command
+            && (self.queue.0 != *id || self.busy(&format!("queue:{id}")))
+        {
+            return false;
+        }
         self.live() || !command.needs_players()
+    }
+
+    fn set_queue(&mut self, id: String, result: Result<Vec<Item>, String>) {
+        // Queue commands address positions. After a failed read the old
+        // position may already belong to a different track.
+        let Ok(items) = result else {
+            self.queue = Default::default();
+            return;
+        };
+        self.queue = (id, Arc::new(items));
     }
 
     fn set_live(&mut self, live: bool) {
@@ -1341,17 +1357,23 @@ impl Worker {
         if !stale {
             return;
         }
-        self.queue_key = (focus.clone(), track, Some(Instant::now()));
-        if let Ok(items) = self.client.browse(&ip, "Q:0", QUEUE_READ) {
-            let items: Vec<Item> = items
-                .into_iter()
-                .map(|mut item| {
-                    item.art = item.art.map(|art| absolute(&art, &ip));
-                    item
-                })
-                .collect();
-            self.with_model(|m| m.queue = (focus, Arc::new(items)));
+        let mut result = self.client.browse(&ip, "Q:0", QUEUE_READ);
+        if let Ok(items) = &mut result {
+            for item in items {
+                item.art = item.art.take().map(|art| absolute(&art, &ip));
+            }
         }
+        // Retry after an edit on the next poll, then at the usual interval.
+        let at = (!force || result.is_ok()).then(Instant::now);
+        self.queue_key = (focus.clone(), track, at);
+        self.with_model(|m| m.set_queue(focus, result));
+    }
+
+    fn queue_edited(&mut self, id: &str) {
+        self.refresh_queue(true);
+        self.with_model(|m| {
+            m.pending.remove(&format!("queue:{id}"));
+        });
     }
 
     fn apply(&mut self, command: Command) {
@@ -1376,8 +1398,8 @@ impl Worker {
                 }
             }),
             Err(error) => {
-                // The players said no: drop what was shown ahead of them
-                // and read them again, so the screen shows what is.
+                // Read the queue before releasing any pending edit.
+                self.refresh_queue(true);
                 self.with_model(|m| {
                     if let Some(key) = &key {
                         m.pending.remove(key);
@@ -1402,7 +1424,6 @@ impl Worker {
                 }
                 self.last_topology = None;
                 self.last_favorites = None;
-                self.refresh_queue(true);
                 self.fail(error);
             }
         }
@@ -1425,6 +1446,7 @@ impl Worker {
                 self.last_settings.remove(&id);
             }
             Command::Refresh => {
+                self.queue_key.2 = None;
                 self.last_topology = None;
                 self.last_favorites = None;
                 self.last_light.clear();
@@ -1583,10 +1605,7 @@ impl Worker {
                 let after = if next { self.playing_track(&id) } else { None };
                 self.client
                     .enqueue(&ip(self, &id)?, &item.uri, &item.metadata, after)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::Join(uuid, coordinator) => {
                 self.regroup_soon();
@@ -1617,17 +1636,11 @@ impl Worker {
             Command::Transfer(id, to, others) => self.transfer(&id, &to, &others)?,
             Command::RemoveTrack(id, track) => {
                 self.client.remove_from_queue(&ip(self, &id)?, track)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::MoveTrack(id, track, before) => {
                 self.client.move_in_queue(&ip(self, &id)?, track, before)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::SaveQueue(id, title) => {
                 self.client.save_queue(&ip(self, &id)?, &title)?;
@@ -1636,10 +1649,7 @@ impl Worker {
             }
             Command::ClearQueue(id) => {
                 self.client.clear_queue(&ip(self, &id)?)?;
-                self.refresh_queue(true);
-                self.with_model(|m| {
-                    m.pending.remove(&format!("queue:{id}"));
-                });
+                self.queue_edited(&id);
             }
             Command::AddFavorite(id, item) => {
                 self.client
@@ -2788,6 +2798,29 @@ mod tests {
             &Command::RemoveFavorite("g".into(), "FV:2/12".into()),
         );
         assert!(model.favorites.is_empty());
+    }
+
+    #[test]
+    fn a_failed_queue_read_blocks_old_positions_until_the_next_read() {
+        let mut model = one_group();
+        let track = |title: &str| Item {
+            title: title.into(),
+            ..Item::default()
+        };
+        model.set_queue("g".into(), Ok(vec![track("A"), track("B"), track("C")]));
+        let remove = Command::RemoveTrack("g".into(), 2);
+        assert!(model.accepts(&remove));
+        predict(&mut model, &remove);
+        assert!(!model.accepts(&remove));
+        model.set_queue("g".into(), Err("timeout".into()));
+        model.pending.remove("queue:g");
+        assert!(model.queue.1.is_empty());
+        assert!(!model.accepts(&remove));
+        assert!(!model.accepts(&Command::MoveTrack("g".into(), 2, 1)));
+        assert!(!model.accepts(&Command::PlayTrack("g".into(), 2)));
+        model.set_queue("g".into(), Ok(vec![track("A"), track("C")]));
+        assert_eq!(model.queue.1[1].title, "C");
+        assert!(model.accepts(&remove));
     }
 
     #[test]
