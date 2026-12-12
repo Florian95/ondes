@@ -167,6 +167,24 @@ pub struct App {
     shot_requested: bool,
 }
 
+fn service_setup(model: &Model) -> Option<(&str, Vec<u32>)> {
+    let room = model.rooms().find(|r| !r.ip.is_empty())?;
+    let mut services: Vec<u32> = model
+        .favorites
+        .iter()
+        .chain(model.playlists.iter())
+        .map(|item| item.uri.as_str())
+        .chain(model.history.iter().map(|e| e.uri.as_str()))
+        .filter_map(catalog::service_id)
+        .collect();
+    if services.is_empty() && !model.library_read {
+        return None;
+    }
+    services.sort_unstable();
+    services.dedup();
+    Some((&room.ip, services))
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
         let ctx = &cc.egui_ctx;
@@ -758,42 +776,15 @@ impl App {
         if !same || self.named_services.is_none() {
             self.accounts = Arc::new(catalog::accounts(now.0.iter().chain(now.1.iter())));
             self.read_from = Some(now);
-            self.name_services();
-        }
-    }
-
-    /// Names to the library the services the favourites, the playlists
-    /// and the history use, when they change.
-    fn name_services(&mut self) {
-        let Some(ip) = self
-            .model
-            .groups
-            .iter()
-            .flat_map(|g| g.rooms.iter())
-            .map(|r| r.ip.clone())
-            .find(|ip| !ip.is_empty())
-        else {
-            return;
-        };
-        let mut services: Vec<u32> = self
-            .model
-            .favorites
-            .iter()
-            .chain(self.model.playlists.iter())
-            .map(|item| item.uri.as_str())
-            .chain(self.model.history.iter().map(|e| e.uri.as_str()))
-            .filter_map(catalog::service_id)
-            .collect();
-        // Before the favourites are read, the list would be empty for a
-        // moment and the services page would flash bare.
-        if services.is_empty() {
-            return;
-        }
-        services.sort_unstable();
-        services.dedup();
-        if self.named_services.as_ref() != Some(&services) {
-            self.named_services = Some(services.clone());
-            self.library.ask(Ask::Setup { ip, services });
+            if let Some((ip, services)) = service_setup(&self.model)
+                && self.named_services.as_ref() != Some(&services)
+            {
+                self.named_services = Some(services.clone());
+                self.library.ask(Ask::Setup {
+                    ip: ip.to_owned(),
+                    services,
+                });
+            }
         }
     }
 
@@ -2618,4 +2609,20 @@ fn link(ui: &mut Ui, text: RichText, tip: &str) -> egui::Response {
         );
     }
     response.on_hover_text(tip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_house_without_favorites_can_add_its_first_service() {
+        let mut model = crate::demo::model();
+        model.favorites = Arc::default();
+        model.playlists = Arc::default();
+        model.history = Arc::default();
+        assert_eq!(service_setup(&model), Some(("192.0.2.1", vec![])));
+        model.library_read = false;
+        assert_eq!(service_setup(&model), None);
+    }
 }

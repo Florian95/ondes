@@ -278,9 +278,7 @@ fn run(shared: Arc<Shared>, asks: Receiver<Ask>) {
     let mut player = String::new();
     while let Ok(ask) = asks.recv() {
         match ask {
-            Ask::Setup { ip, mut services } => {
-                services.sort_unstable();
-                services.dedup();
+            Ask::Setup { ip, services } => {
                 if services == wanted && shared.caller().is_some() {
                     continue;
                 }

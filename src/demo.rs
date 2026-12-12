@@ -354,6 +354,7 @@ pub fn model() -> Model {
     Model {
         status: crate::engine::Status::Ready,
         groups,
+        library_read: true,
         favorites: Arc::new(favorites()),
         playlists: Arc::new(playlists()),
         queue,

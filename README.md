@@ -86,6 +86,9 @@ and in the Sonos app for Mac 17.2.5.
   </tr>
 </table>
 
+You can add a music service from the Services view even if you have no
+Sonos favorites yet. Playback uses the account linked to your speakers.
+
 Ondes does not replace the Sonos app for everything: setting up speakers,
 software updates, Trueplay and alarms stay there.
 

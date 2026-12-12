@@ -256,6 +256,8 @@ pub enum Status {
 pub struct Model {
     pub status: Status,
     pub groups: Vec<Group>,
+    /// The first request for favorites and playlists has finished.
+    pub library_read: bool,
     pub favorites: Arc<Vec<Item>>,
     pub playlists: Arc<Vec<Item>>,
     /// The focused group's queue: its coordinator and its tracks.
@@ -305,6 +307,7 @@ impl Default for Model {
         Self {
             status: Status::Searching,
             groups: Vec::new(),
+            library_read: false,
             favorites: Arc::default(),
             playlists: Arc::default(),
             queue: (String::new(), Arc::default()),
@@ -1288,6 +1291,7 @@ impl Worker {
         let favorites = self.client.browse(&seed, "FV:2", 500);
         let playlists = self.client.browse(&seed, "SQ:", 500);
         self.with_model(|model| {
+            model.library_read = true;
             if let Ok(favorites) = favorites {
                 model.favorites = Arc::new(favorites);
                 // The heart's change is now the players' own list.
