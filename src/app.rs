@@ -1082,6 +1082,25 @@ impl eframe::App for App {
             mini::show(self, &ctx);
             return;
         }
+        let shelf = self.library.snapshot();
+        for service in &self.shelf.services {
+            let id = service.id;
+            if self.shelf.session(id) != shelf.session(id) {
+                self.explore.forget_service(id);
+                if self.asked_track.as_ref().is_some_and(|p| p.0 == id) {
+                    self.asked_track = None;
+                }
+                if self
+                    .opening
+                    .as_ref()
+                    .and_then(|o| catalog::service_id(&o.uri))
+                    == Some(id)
+                {
+                    self.opening = None;
+                }
+            }
+        }
+        self.shelf = shelf;
         crate::actions::follow(self);
         // A rename menu closed with a name half typed: forget it.
         if self.rename_in_menu && self.menu_frame + 1 < ctx.cumulative_frame_nr() {
@@ -1092,7 +1111,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.show_notice(&ctx);
-        self.shelf = self.library.snapshot();
         self.ask_quality(&ctx);
         self.read_model();
         self.shortcuts(&ctx);

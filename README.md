@@ -158,7 +158,8 @@ search and browse, and to the App Store for the services' logos. There is
 no Ondes server and no telemetry. The history stays in
 `~/Library/Application Support/Ondes` (`~/.local/share/ondes` on Linux), or in
 your iCloud Drive if you share it between Macs. The access you give a music
-service stays on your computer.
+service stays on your computer. Removing its authorization clears that
+service's cached folders and search results.
 
 ## Contributing
 

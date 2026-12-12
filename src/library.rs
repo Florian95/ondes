@@ -102,6 +102,8 @@ pub struct Shelf {
     pub offered: Vec<(u32, String)>,
     pub search: Arc<Search>,
     pub folders: HashMap<Place, Arc<Folder>>,
+    /// Replies from before a sign-out belong to the previous account.
+    sessions: HashMap<u32, u64>,
     /// What tracks and streams are made of, by their address; none when
     /// it could not be read.
     pub qualities: HashMap<String, Option<crate::quality::Quality>>,
@@ -110,6 +112,32 @@ pub struct Shelf {
 impl Shelf {
     pub fn service(&self, id: u32) -> Option<&Source> {
         self.services.iter().find(|s| s.id == id)
+    }
+
+    pub fn session(&self, id: u32) -> u64 {
+        self.sessions.get(&id).copied().unwrap_or_default()
+    }
+
+    fn finish_folder(&mut self, place: Place, session: u64, answer: Result<Page, String>) {
+        if self.session(place.0) != session {
+            return;
+        }
+        if let Some(folder) = self.folders.get_mut(&place) {
+            let folder = Arc::make_mut(folder);
+            match answer {
+                Ok(page) => folder.page = Some(page),
+                Err(error) => folder.error = Some(error),
+            }
+        }
+    }
+
+    fn finish_batch(&mut self, session: u64, batch: Arc<Batch>) {
+        let current = self.session(batch.service) == session;
+        let search = Arc::make_mut(&mut self.search);
+        search.pending = search.pending.saturating_sub(1);
+        if current {
+            search.batches.push(batch);
+        }
     }
 }
 
@@ -245,6 +273,13 @@ impl Shared {
 
     fn set_access(&self, id: u32, access: Access) {
         self.edit(|shelf| {
+            if access == Access::SignIn {
+                *shelf.sessions.entry(id).or_default() += 1;
+                shelf.folders.retain(|(service, _), _| *service != id);
+                Arc::make_mut(&mut shelf.search)
+                    .batches
+                    .retain(|batch| batch.service != id);
+            }
             if let Some(source) = shelf.services.iter_mut().find(|s| s.id == id) {
                 source.access = access;
             }
@@ -502,27 +537,28 @@ fn setup(shared: &Shared, ip: &str, wanted: &[u32]) -> Result<(), String> {
 fn search(shared: &Arc<Shared>, term: String, scope: Option<u32>, kind: Option<Kind>) {
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let term = term.trim().to_string();
-    let usable: Vec<u32> = shared
+    let usable: Vec<_> = shared
         .state
         .lock()
-        .map(|s| {
-            s.services
+        .map(|shelf| {
+            shelf
+                .services
                 .iter()
                 .filter(|s| s.access.usable() && scope.is_none_or(|id| id == s.id))
-                .map(|s| s.id)
+                .map(|s| (s.id, shelf.session(s.id)))
                 .collect()
         })
         .unwrap_or_default();
     let caller = shared.caller();
     let mut requests = Vec::new();
     if !term.is_empty() && caller.is_some() {
-        for id in usable {
+        for (id, session) in usable {
             let Some(known) = shared.known(id) else {
                 continue;
             };
             for (category, mapped) in &known.categories {
                 if kind.is_none_or(|k| k == *category) {
-                    requests.push((known.clone(), *category, mapped.clone()));
+                    requests.push((known.clone(), session, *category, mapped.clone()));
                 }
             }
         }
@@ -542,7 +578,7 @@ fn search(shared: &Arc<Shared>, term: String, scope: Option<u32>, kind: Option<K
     };
     // A wide search shows a few of each; a narrow one shows more.
     let count = if kind.is_some() { 40 } else { 8 };
-    for (known, category, mapped) in requests {
+    for (known, session, category, mapped) in requests {
         let shared = Arc::clone(shared);
         let caller = caller.clone();
         let term = term.clone();
@@ -569,9 +605,7 @@ fn search(shared: &Arc<Shared>, term: String, scope: Option<u32>, kind: Option<K
                 if shared.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let search = Arc::make_mut(&mut shelf.search);
-                search.batches.push(batch);
-                search.pending = search.pending.saturating_sub(1);
+                shelf.finish_batch(session, batch);
             });
         });
     }
@@ -616,8 +650,11 @@ fn fetch_folder(
     + Send
     + 'static,
 ) {
-    let mut fresh = false;
+    let mut session = None;
     shared.edit(|shelf| {
+        if !shelf.service(place.0).is_some_and(|s| s.access.usable()) {
+            return;
+        }
         let used = shelf.folders.values().map(|f| f.used).max().unwrap_or(0) + 1;
         if let Some(kept) = shelf.folders.get_mut(&place)
             && kept.error.is_none()
@@ -625,7 +662,7 @@ fn fetch_folder(
             Arc::make_mut(kept).used = used;
             return;
         }
-        fresh = true;
+        session = Some(shelf.session(place.0));
         if shelf.folders.len() >= KEPT_FOLDERS
             && let Some(oldest) = shelf
                 .folders
@@ -644,33 +681,16 @@ fn fetch_folder(
             }),
         );
     });
-    if !fresh {
-        return;
-    }
-    let finish = |shared: &Shared, place: Place, answer: Result<Page, String>| {
-        shared.edit(|shelf| {
-            let used = shelf.folders.get(&place).map_or(0, |f| f.used);
-            let (page, error) = match answer {
-                Ok(page) => (Some(page), None),
-                Err(error) => (None, Some(error)),
-            };
-            shelf
-                .folders
-                .insert(place, Arc::new(Folder { page, error, used }));
-        });
-    };
+    let Some(session) = session else { return };
     let (Some(caller), Some(known)) = (shared.caller(), shared.known(place.0)) else {
-        finish(
-            shared,
-            place,
-            Err(l("Services pas encore lus", "Services not read yet").into()),
-        );
+        let error = l("Services pas encore lus", "Services not read yet");
+        shared.edit(|s| s.finish_folder(place, session, Err(error.into())));
         return;
     };
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
         let answer = shared.with_token(known.service.id, |token| load(&caller, &known, token));
-        finish(&shared, place, answer);
+        shared.edit(|s| s.finish_folder(place, session, answer));
     });
 }
 
@@ -901,6 +921,66 @@ mod tests {
             })
         });
         shared
+    }
+
+    fn playlists(service: u32) -> Arc<Batch> {
+        Arc::new(Batch {
+            service,
+            kind: Kind::Playlist,
+            entries: vec![Entry::default()],
+            millis: 1,
+            error: None,
+        })
+    }
+
+    fn folder(page: Option<Page>) -> Arc<Folder> {
+        Arc::new(Folder {
+            page,
+            error: None,
+            used: 1,
+        })
+    }
+
+    #[test]
+    fn signing_out_keeps_the_other_services_folders_and_results() {
+        let shared = service();
+        shared.edit(|s| {
+            for id in [1, 2] {
+                s.folders
+                    .insert((id, "root".into()), folder(Some(Page::default())));
+                s.finish_batch(s.session(id), playlists(id));
+            }
+        });
+        shared.sign_out(1);
+        let s = shared.state.lock().unwrap();
+        assert!(!s.folders.contains_key(&(1, "root".into())));
+        assert!(s.folders.contains_key(&(2, "root".into())));
+        assert_eq!(s.search.batches.len(), 1);
+        assert_eq!(s.search.batches[0].service, 2);
+    }
+
+    #[test]
+    fn late_pages_and_search_results_cannot_reach_the_next_account() {
+        let shared = service();
+        let place = (1, "root".to_string());
+        let old = shared.state.lock().unwrap().session(1);
+        let _ = shared.with_token(1, |_| Err::<(), _>(Failure::SignedOut));
+        let attempt = shared.tokens.lock().unwrap().next_attempt(1);
+        assert!(shared.update_link(1, attempt, |tokens| {
+            tokens.set(1, token("second"));
+            Access::Ready
+        }));
+        let mut s = shared.state.lock().unwrap();
+        s.folders.insert(place.clone(), folder(None));
+        Arc::make_mut(&mut s.search).pending = 1;
+        s.finish_folder(place.clone(), old, Ok(Page::default()));
+        s.finish_batch(old, playlists(1));
+        assert!(s.folders[&place].page.is_none());
+        assert!(s.search.batches.is_empty());
+        assert_eq!(s.search.pending, 0);
+        let current = s.session(1);
+        s.finish_folder(place.clone(), current, Ok(Page::default()));
+        assert!(s.folders[&place].page.is_some());
     }
 
     #[test]
