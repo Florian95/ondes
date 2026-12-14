@@ -352,6 +352,17 @@ impl Model {
         self.queue = (id, Arc::new(items));
     }
 
+    /// Known groups can still report playback when the room list fails.
+    fn can_poll_groups_after_failure(&mut self, error: String) -> bool {
+        if self.groups.is_empty() {
+            self.status = Status::Failed(error);
+            self.set_live(false);
+            return false;
+        }
+        log::warn!("{error}");
+        true
+    }
+
     fn set_live(&mut self, live: bool) {
         match (live, self.offline) {
             (true, Some(_)) => self.offline = None,
@@ -798,9 +809,11 @@ impl Worker {
                         if answered {
                             self.with_model(|m| m.set_live(true));
                         } else if !readings.is_empty() {
-                            // No player answered: ask the house now
-                            // whether it is still there.
-                            self.last_topology = None;
+                            if self.seed.is_none() {
+                                self.with_model(|m| m.set_live(false));
+                            } else {
+                                self.last_topology = None;
+                            }
                         }
                         for (due, reading) in readings {
                             self.apply_reading(&due, reading, started);
@@ -867,21 +880,29 @@ impl Worker {
 
     fn poll(&mut self) {
         let now = Instant::now();
-        if self.seed.is_none() {
-            match discover(Duration::from_secs(6)) {
-                Ok(ip) => self.seed = Some(ip),
+        if stale(self.last_topology, Duration::from_secs(8)) && !self.held("topology") {
+            match find_topology(
+                self.seed.as_deref(),
+                &self.model,
+                || discover(Duration::from_secs(6)),
+                |ip| self.client.topology(ip),
+            ) {
+                Ok((ip, topology)) => {
+                    self.seed = Some(ip);
+                    self.last_topology = Some(Instant::now());
+                    self.apply_topology(topology);
+                }
                 Err(error) => {
-                    self.with_model(|m| {
-                        m.status = Status::Failed(error);
-                        m.set_live(false);
-                    });
-                    std::thread::sleep(Duration::from_secs(3));
-                    return;
+                    self.seed = None;
+                    let mut known = false;
+                    self.with_model(|m| known = m.can_poll_groups_after_failure(error));
+                    if !known {
+                        std::thread::sleep(Duration::from_secs(3));
+                        return;
+                    }
+                    self.last_topology = Some(Instant::now());
                 }
             }
-        }
-        if stale(self.last_topology, Duration::from_secs(8)) {
-            self.refresh_topology();
         }
         // The reads go out in the background, one thread per group, and
         // come back as a message: commands do not wait for them.
@@ -1049,25 +1070,7 @@ impl Worker {
         });
     }
 
-    fn refresh_topology(&mut self) {
-        let Some(seed) = self.seed.clone() else {
-            return;
-        };
-        self.last_topology = Some(Instant::now());
-        if self.held("topology") {
-            return;
-        }
-        let topology = match self.client.topology(&seed) {
-            Ok(t) => t,
-            Err(error) => {
-                // The seed may have left; look for another player next
-                // time. The window says the players are out of reach.
-                log::warn!("{error}");
-                self.seed = None;
-                self.with_model(|m| m.set_live(false));
-                return;
-            }
-        };
+    fn apply_topology(&mut self, topology: Vec<TopologyGroup>) {
         // A player's model is read once; one that does not answer is not
         // asked again on every pass.
         for ip in topology
@@ -1994,6 +1997,49 @@ fn step_refused(error: String, plain: &str) -> String {
     }
 }
 
+fn find_topology(
+    seed: Option<&str>,
+    model: &Mutex<Model>,
+    search: impl FnOnce() -> Result<String, String>,
+    read: impl Fn(&str) -> Result<Vec<TopologyGroup>, String> + Sync,
+) -> Result<(String, Vec<TopologyGroup>), String> {
+    if let Some(ip) = seed {
+        match read(ip) {
+            Ok(groups) => return Ok((ip.to_owned(), groups)),
+            Err(error) => log::warn!("{error}"),
+        }
+    }
+
+    // After a network interruption, direct calls can work even when
+    // multicast discovery gets no replies.
+    let addresses = model
+        .lock()
+        .map(|m| {
+            m.rooms()
+                .filter(|room| Some(room.ip.as_str()) != seed)
+                .map(|room| room.ip.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let known = std::thread::scope(|scope| {
+        let read = &read;
+        let calls: Vec<_> = addresses
+            .into_iter()
+            .map(|ip| scope.spawn(move || read(&ip).ok().map(|groups| (ip, groups))))
+            .collect();
+        calls
+            .into_iter()
+            .find_map(|call| call.join().ok().flatten())
+    });
+    if let Some(found) = known {
+        return Ok(found);
+    }
+
+    let ip = search()?;
+    let groups = read(&ip)?;
+    Ok((ip, groups))
+}
+
 fn stale(at: Option<Instant>, every: Duration) -> bool {
     at.is_none_or(|t| t.elapsed() > every)
 }
@@ -2729,6 +2775,75 @@ mod tests {
                     .collect(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_known_room_can_reconnect_without_discovery() {
+        let mut model = one_group();
+        let mut other = room("salon", "Salon");
+        other.ip = "10.0.0.5".into();
+        model.groups.push(Group::alone(other));
+        model.set_live(false);
+        let model = Mutex::new(model);
+        for seed in [None, Some("10.0.0.2")] {
+            let (ip, groups) = find_topology(
+                seed,
+                &model,
+                || panic!("a known room answered"),
+                |ip| match ip {
+                    "10.0.0.5" => Ok(topology(&[&["salon"]])),
+                    _ => Err("Unreachable".into()),
+                },
+            )
+            .unwrap();
+            assert_eq!(ip, "10.0.0.5");
+            assert_eq!(groups[0].members[0].uuid, "salon");
+        }
+    }
+
+    #[test]
+    fn discovery_finds_a_room_that_changed_address() {
+        let (ip, _) = find_topology(
+            Some("10.0.0.2"),
+            &Mutex::new(one_group()),
+            || Ok("10.0.0.9".into()),
+            |ip| match ip {
+                "10.0.0.9" => Ok(topology(&[&["g"]])),
+                _ => Err("Unreachable".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(ip, "10.0.0.9");
+    }
+
+    #[test]
+    fn missing_topology_only_stops_polling_before_the_first_room() {
+        let mut model = Model::default();
+        assert!(!model.can_poll_groups_after_failure("No reply".into()));
+        assert_eq!(model.status, Status::Failed("No reply".into()));
+        assert!(!model.live());
+
+        let mut model = one_group();
+        model.status = Status::Ready;
+        assert!(model.can_poll_groups_after_failure("No reply".into()));
+        assert_eq!(model.status, Status::Ready);
+        assert!(model.accepts(&Command::Play("g".into())));
+        model.set_live(false);
+        assert!(model.can_poll_groups_after_failure("No reply".into()));
+        assert!(!model.live());
+    }
+
+    #[test]
+    fn no_reply_keeps_the_last_known_rooms_for_the_next_attempt() {
+        let model = Mutex::new(one_group());
+        let result = find_topology(
+            None,
+            &model,
+            || Err("No SSDP reply".into()),
+            |_| Err("Unreachable".into()),
+        );
+        assert_eq!(result.unwrap_err(), "No SSDP reply");
+        assert_eq!(names(&model.lock().unwrap()), ["Bureau"]);
     }
 
     #[test]
