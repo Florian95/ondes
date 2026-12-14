@@ -133,6 +133,13 @@ impl Entry {
         (self.title == "Up next" && self.album == "DJ") || self.title.starts_with("ZPSTR_")
     }
 
+    fn with_current_rooms(&self, renames: &[Rename]) -> Self {
+        Self {
+            room: renamed_room(&self.room, self.at, renames),
+            ..self.clone()
+        }
+    }
+
     /// The same thing heard in the same room, so a restart or a pause
     /// does not write it twice.
     fn repeats(&self, other: &Self) -> bool {
@@ -318,11 +325,14 @@ impl Forgotten {
 
     /// Whether an entry, its rooms by today's names, is this listening,
     /// as this Mac or another one noted it.
-    fn covers(&self, entry: &Entry) -> bool {
+    fn covers(&self, entry: &Entry, renames: &[Rename]) -> bool {
+        if (entry.at - self.at).abs() > SAME_LISTENING {
+            return false;
+        }
         Entry {
             at: self.at,
             heard: self.heard,
-            room: self.room.clone(),
+            room: renamed_room(&self.room, self.at, renames),
             title: self.title.clone(),
             artist: self.artist.clone(),
             album: String::new(),
@@ -330,14 +340,39 @@ impl Forgotten {
             uri: String::new(),
         }
         .same_listening(entry)
-            && (entry.at - self.at).abs() <= SAME_LISTENING
     }
 }
 
-fn read_lines<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> Vec<T> {
-    std::fs::read_to_string(path)
-        .map(|text| text.lines().filter_map(parse).collect())
-        .unwrap_or_default()
+/// A file's text, and whether it is damaged: bytes that are not text, here
+/// replaced, or a last line cut short. A missing file reads as empty.
+fn read_text(path: &Path) -> std::io::Result<(String, bool)> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let damaged = matches!(text, std::borrow::Cow::Owned(_))
+                || !(text.is_empty() || text.ends_with('\n'));
+            Ok((text.into_owned(), damaged))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(error) => {
+            log::warn!("historique : {error}");
+            Err(error)
+        }
+    }
+}
+
+fn read_lines<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> std::io::Result<Vec<T>> {
+    Ok(read_text(path)?.0.lines().filter_map(parse).collect())
+}
+
+/// One of this Mac's files, and whether it is damaged. A file that cannot
+/// be opened is set aside, so a new one starts.
+fn read_own<T>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> (Vec<T>, bool) {
+    let (text, damaged) = read_text(path).unwrap_or_else(|_| {
+        let _ = std::fs::rename(path, path.with_extension("illisible"));
+        (String::new(), false)
+    });
+    (text.lines().filter_map(parse).collect(), damaged)
 }
 
 /// Adds to `mine` what `theirs` has and it lacks. Returns whether it took
@@ -385,16 +420,34 @@ fn file_mac(name: &str) -> Option<&str> {
     name.strip_prefix("historique-")?.strip_suffix(".tsv")
 }
 
+fn heard_line(line: &str) -> Option<Entry> {
+    Entry::parse(line).filter(|e| !e.noise())
+}
+
 /// The entries of a file, oldest first.
-fn read(path: &Path) -> Vec<Entry> {
-    std::fs::read_to_string(path)
-        .map(|text| {
-            text.lines()
-                .filter_map(Entry::parse)
-                .filter(|e| !e.noise())
-                .collect()
+fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
+    read_lines(path, heard_line)
+}
+
+fn local_changes(path: &Path) -> (Vec<Rename>, Vec<Forgotten>) {
+    (
+        read_own(&path.with_file_name(RENAMED), Rename::parse).0,
+        read_own(&path.with_file_name(FORGOTTEN), Forgotten::parse).0,
+    )
+}
+
+/// The directory stays in place even when clearing the history removes its file.
+/// Dropping the handle releases the lock for other instances on this computer.
+fn lock_local(path: Option<&Path>) -> std::io::Result<Option<std::fs::File>> {
+    path.and_then(Path::parent)
+        .map(|dir| {
+            std::fs::create_dir_all(dir)?;
+            let folder = std::fs::File::open(dir)?;
+            folder.lock()?;
+            Ok(folder)
         })
-        .unwrap_or_default()
+        .transpose()
+        .inspect_err(|error| log::warn!("historique : {error}"))
 }
 
 /// When a file last changed and its size, to tell another process
@@ -404,13 +457,16 @@ fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Writes the file again. Returns whether it could.
+/// Writes the file again, swapped in whole so a full disk leaves the old
+/// one. Returns whether it could.
 fn write(path: &Path, oldest_first: impl Iterator<Item = String>) -> bool {
     let text: String = oldest_first.map(|line| line + "\n").collect();
+    let fresh = path.with_extension("tsv.tmp");
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(path, text));
+        .and_then(|()| std::fs::write(&fresh, text))
+        .and_then(|()| std::fs::rename(&fresh, path));
     if let Err(error) = &written {
         log::warn!("historique : {error}");
     }
@@ -507,13 +563,7 @@ impl Store {
             .and_then(|path| std::fs::read_to_string(path.with_file_name(HIDDEN)).ok())
             .and_then(|text| text.trim().parse().ok())
             .unwrap_or(i64::MIN);
-        let beside = |name: &str| path.as_ref().map(|path| path.with_file_name(name));
-        let renames = beside(RENAMED)
-            .map(|path| read_lines(&path, Rename::parse))
-            .unwrap_or_default();
-        let forgotten = beside(FORGOTTEN)
-            .map(|path| read_lines(&path, Forgotten::parse))
-            .unwrap_or_default();
+        let (renames, forgotten) = path.as_deref().map(local_changes).unwrap_or_default();
         let mut store = Self {
             renames,
             forgotten,
@@ -532,25 +582,36 @@ impl Store {
 
     /// The file in the app's folder, `~/Library/Application Support/Ondes`.
     pub fn open() -> Self {
-        let path = crate::library::data_file("historique.tsv");
-        let mut entries = path.as_deref().map(read).unwrap_or_default();
-        if entries.len() > KEPT {
-            entries.drain(..entries.len() - KEPT);
-            if let Some(path) = &path {
-                write(path, entries.iter().map(Entry::line));
-            }
+        Self::open_path(crate::library::data_file("historique.tsv"))
+    }
+
+    fn open_path(path: Option<PathBuf>) -> Self {
+        let mut store = Self::new(path, Vec::new());
+        // Not read yet: the first reload reads the file.
+        store.seen = None;
+        if let Ok((_lock, _)) = store.lock_and_reload()
+            && store.own.len() > KEPT
+        {
+            store.own.truncate(KEPT);
+            store.save();
+            store.merge();
         }
-        entries.reverse();
-        log::info!("historique : {} écoutes lues dans {path:?}", entries.len());
-        Self::new(path, entries)
+        log::info!(
+            "historique : {} écoutes lues dans {:?}",
+            store.own.len(),
+            store.path
+        );
+        store
     }
 
     /// Keeps entries this many days from now on, and forgets the older
     /// ones at once.
     pub fn keep(&mut self, days: Option<u32>) {
         self.keep = days;
+        let Ok((_lock, _)) = self.lock_and_reload() else {
+            return;
+        };
         self.forget_old(crate::engine::unix_now());
-        self.merge();
     }
 
     /// Shares the history with the other Macs through a folder, or stops
@@ -567,7 +628,10 @@ impl Store {
         if self.shared.is_some() {
             // What another Mac emptied goes before this one's copy is
             // written again.
-            self.sync();
+            let Ok((_lock, _)) = self.lock_and_reload() else {
+                return;
+            };
+            self.sync_macs();
             self.save();
         }
         self.merge();
@@ -587,12 +651,23 @@ impl Store {
     }
 
     /// Reads again what another Ondes on this Mac and the other Macs
-    /// changed. Returns whether the entries did.
+    /// changed. Returns whether the entries or the sharing did.
     pub fn sync(&mut self) -> bool {
-        let reloaded = self.reload();
+        let sharing = self.sharing();
+        let Ok((_lock, reloaded)) = self.lock_and_reload() else {
+            return false;
+        };
+        self.sync_macs() || reloaded || sharing != self.sharing()
+    }
+
+    fn sync_macs(&mut self) -> bool {
         let renamed = self.sync_renames();
         let forgotten = self.sync_forgotten();
-        self.sync_shared() || reloaded || renamed || forgotten
+        if renamed || forgotten {
+            self.drop_forgotten();
+            self.merge();
+        }
+        self.sync_shared() || renamed || forgotten
     }
 
     /// Takes the renames another Mac made, and gives it this one's.
@@ -600,16 +675,15 @@ impl Store {
         let Some(shared) = &self.shared else {
             return false;
         };
-        let theirs = read_lines(&shared.dir.join(RENAMED), Rename::parse);
+        let Ok(theirs) = read_lines(&shared.dir.join(RENAMED), Rename::parse) else {
+            return false;
+        };
         let (took, they_lack) = take_missing(&mut self.renames, &theirs);
         if took {
             self.renames.sort_by_key(|r| r.at);
         }
         if took || they_lack {
             self.save_renames();
-        }
-        if took {
-            self.merge();
         }
         took
     }
@@ -619,41 +693,42 @@ impl Store {
         let Some(shared) = &self.shared else {
             return false;
         };
-        let theirs = read_lines(&shared.dir.join(FORGOTTEN), Forgotten::parse);
+        let Ok(theirs) = read_lines(&shared.dir.join(FORGOTTEN), Forgotten::parse) else {
+            return false;
+        };
         let (took, they_lack) = take_missing(&mut self.forgotten, &theirs);
         if took || they_lack {
             self.save_forgotten();
         }
-        if took {
-            self.drop_forgotten();
-            self.merge();
-        }
         took
     }
 
-    /// Reads this Mac's file again when another process wrote it.
-    fn reload(&mut self) -> bool {
+    /// Keep the lock through the write so a second instance cannot append
+    /// between reading the history and replacing it.
+    fn lock_and_reload(&mut self) -> std::io::Result<(Option<std::fs::File>, bool)> {
+        let lock = lock_local(self.path.as_deref())?;
         let Some(path) = &self.path else {
-            return false;
+            return Ok((lock, false));
         };
         let now = stamp(path);
-        if now == self.seen {
-            return false;
+        let (renames, forgotten) = local_changes(path);
+        let mut changed = self.renames != renames || self.forgotten != forgotten;
+        (self.renames, self.forgotten) = (renames, forgotten);
+        if now != self.seen {
+            let (mut own, damaged) = read_own(path, heard_line);
+            own.reverse();
+            changed |= self.own != own;
+            self.own = own;
+            self.seen = now;
+            if damaged {
+                // Written again, the next listen starts on a line of its own.
+                self.save();
+            }
         }
-        self.seen = now;
-        let mut own = read(path);
-        own.reverse();
-        if own == self.own {
-            return false;
+        if changed {
+            self.merge();
         }
-        log::info!(
-            "historique : relu, {} écoutes au lieu de {}",
-            own.len(),
-            self.own.len()
-        );
-        self.own = own;
-        self.merge();
-        true
+        Ok((lock, changed))
     }
 
     fn sync_shared(&mut self) -> bool {
@@ -699,19 +774,19 @@ impl Store {
             .retain(|(path, ..)| found.iter().any(|(f, _)| f == path));
         let mut changed = purge || shared.others.len() != before;
         for (path, modified) in found {
-            match shared.others.iter_mut().find(|(p, ..)| *p == path) {
-                Some(known) if known.1 == modified => {}
-                Some(known) => {
-                    known.1 = modified;
-                    known.2 = read(&path);
-                    changed = true;
-                }
-                None => {
-                    let entries = read(&path);
-                    shared.others.push((path, modified, entries));
-                    changed = true;
-                }
+            let known = shared.others.iter_mut().find(|(p, ..)| *p == path);
+            if known.as_ref().is_some_and(|known| known.1 == modified) {
+                continue;
             }
+            // A file that cannot be read keeps what was last read from it.
+            let Ok(entries) = read(&path) else {
+                continue;
+            };
+            match known {
+                Some(known) => (known.1, known.2) = (modified, entries),
+                None => shared.others.push((path, modified, entries)),
+            }
+            changed = true;
         }
         if purge {
             log::info!("historique : vidé ailleurs jusqu'à {emptied}");
@@ -749,17 +824,12 @@ impl Store {
     /// The rooms by today's names, whenever an entry was noted.
     fn merge(&mut self) {
         let renames = &self.renames;
-        let today = |e: &Entry| Entry {
-            room: renamed_room(&e.room, e.at, renames),
-            ..e.clone()
-        };
-        let forgotten = &self.forgotten;
-        let kept = |e: &Entry| !forgotten.iter().any(|f| f.covers(e));
+        let kept = |e: &Entry| !self.forgotten.iter().any(|f| f.covers(e, renames));
         let mut lists: Vec<(usize, Entry)> = self
             .own
             .iter()
             .rev()
-            .map(|e| (0, today(e)))
+            .map(|e| (0, e.with_current_rooms(renames)))
             .filter(|(_, e)| kept(e))
             .collect();
         if let Some(shared) = &self.shared {
@@ -768,7 +838,7 @@ impl Store {
                     entries
                         .iter()
                         .filter(|e| e.at > shared.emptied && e.at > self.hidden)
-                        .map(|e| (mac + 1, today(e)))
+                        .map(|e| (mac + 1, e.with_current_rooms(renames)))
                         .filter(|(_, e)| kept(e)),
                 );
             }
@@ -779,20 +849,40 @@ impl Store {
     /// Notes that a room was renamed on the players: what was heard there
     /// before shows under the new name.
     pub fn renamed(&mut self, at: i64, from: &str, to: &str) {
+        let Ok((_lock, _)) = self.lock_and_reload() else {
+            return;
+        };
         self.renames.push(Rename {
             at,
             from: from.to_string(),
             to: to.to_string(),
         });
         self.save_renames();
+        self.drop_forgotten();
         self.merge();
     }
 
     /// Takes a listening out of the history, as shown: on this Mac, and
     /// on the others when shared.
     pub fn forget(&mut self, entry: &Entry) {
+        // Save the name at playback. The displayed name may have belonged
+        // to a different room before the latest rename.
+        let original = self
+            .own
+            .iter()
+            .chain(
+                self.shared
+                    .iter()
+                    .flat_map(|shared| &shared.others)
+                    .flat_map(|(_, _, entries)| entries),
+            )
+            .find(|e| e.at == entry.at && e.with_current_rooms(&self.renames) == *entry);
+        let forgotten = Forgotten::of(original.unwrap_or(entry));
+        let Ok((_lock, _)) = self.lock_and_reload() else {
+            return;
+        };
         log::info!("historique : retiré {} de {}", entry.title, entry.at);
-        self.forgotten.push(Forgotten::of(entry));
+        self.forgotten.push(forgotten);
         self.save_forgotten();
         self.drop_forgotten();
         self.merge();
@@ -800,15 +890,15 @@ impl Store {
 
     /// Takes what was forgotten out of this Mac's file.
     fn drop_forgotten(&mut self) {
+        if self.forgotten.is_empty() {
+            return;
+        }
         let renames = &self.renames;
         let forgotten = &self.forgotten;
         let before = self.own.len();
         self.own.retain(|e| {
-            let today = Entry {
-                room: renamed_room(&e.room, e.at, renames),
-                ..e.clone()
-            };
-            !forgotten.iter().any(|f| f.covers(&today))
+            let today = e.with_current_rooms(renames);
+            !forgotten.iter().any(|f| f.covers(&today, renames))
         });
         if self.own.len() != before {
             self.save();
@@ -861,15 +951,22 @@ impl Store {
     }
 
     /// Adds an entry unless it repeats the last one of its room and
-    /// kind, noted here or on another Mac. Returns whether it was added.
+    /// kind. Returns whether the history changed here or in another instance.
     pub fn note(&mut self, entry: Entry) -> bool {
+        let Ok((_lock, reloaded)) = self.lock_and_reload() else {
+            return false;
+        };
+        let today = entry.with_current_rooms(&self.renames);
         let last = self
             .entries
             .iter()
-            .find(|e| e.room == entry.room && e.heard == entry.heard);
-        let forgotten = self.forgotten.iter().any(|f| f.covers(&entry));
-        if entry.noise() || forgotten || last.is_some_and(|last| last.repeats(&entry)) {
-            return false;
+            .find(|e| e.room == today.room && e.heard == today.heard);
+        let forgotten = self
+            .forgotten
+            .iter()
+            .any(|f| f.covers(&today, &self.renames));
+        if entry.noise() || forgotten || last.is_some_and(|last| last.repeats(&today)) {
+            return reloaded;
         }
         let line = entry.line();
         if let Some(path) = &self.path {
@@ -890,6 +987,9 @@ impl Store {
     /// only: what it noted goes, and what the others noted until now is
     /// hidden here but stays on them.
     pub fn clear(&mut self, everywhere: bool) {
+        let Ok(_lock) = lock_local(self.path.as_deref()) else {
+            return;
+        };
         log::info!("historique : vidé ici, partout : {everywhere}");
         self.own.clear();
         if let Some(path) = &self.path {
@@ -1139,6 +1239,72 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_track_keeps_what_another_instance_wrote() {
+        let dir = std::env::temp_dir().join(format!("ondes-deux-retire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("historique.tsv");
+        let mut a = Store::new(Some(path.clone()), vec![]);
+        let mut b = Store::new(Some(path.clone()), vec![]);
+        let first = track(1_000, "Salon", "Ruckus");
+        let second = track(1_100, "Bureau", "Midnight Walk");
+        let third = track(1_200, "Salon", "Lonely Day");
+        a.note(first.clone());
+        b.note(second.clone());
+        b.sync();
+        a.note(third.clone());
+        b.forget(&second);
+        assert_eq!(read(&path).unwrap(), [first.clone(), third.clone()]);
+        a.forget(&first);
+        assert_eq!(read(&path).unwrap(), [third]);
+        assert_eq!(
+            read_lines(&dir.join(FORGOTTEN), Forgotten::parse)
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_instances_recording_the_same_track_write_it_once() {
+        let dir = std::env::temp_dir().join(format!("ondes-deux-titre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("historique.tsv");
+        let a = Store::new(Some(path.clone()), vec![]);
+        let b = Store::new(Some(path.clone()), vec![]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for mut store in [a, b] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    store.note(track(1_000, "Salon", "Ruckus"));
+                });
+            }
+        });
+        assert_eq!(read(&path).unwrap(), [track(1_000, "Salon", "Ruckus")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_renames_keep_the_lines_that_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("ondes-renommages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new(Some(dir.join("historique.tsv")), vec![]);
+        store.note(track(1_000, "Salon", "Ruckus"));
+        store.renamed(2_000, "Salon", "Bureau");
+        let path = dir.join(RENAMED);
+        std::fs::write(&path, b"2000\tSalon\tBureau\n\xff\n").unwrap();
+        store.renamed(3_000, "Bureau", "Cuisine");
+        assert_eq!(store.entries[0].room, "Cuisine");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "2000\tSalon\tBureau\n3000\tBureau\tCuisine\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_renamed_room_keeps_its_history_under_the_new_name() {
         let dir = std::env::temp_dir().join(format!("ondes-renomme-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1171,7 +1337,7 @@ mod tests {
     }
 
     fn read_back(dir: &Path) -> Vec<Entry> {
-        let mut entries = read(&dir.join("historique.tsv"));
+        let mut entries = read(&dir.join("historique.tsv")).unwrap();
         entries.reverse();
         entries
     }
@@ -1193,6 +1359,63 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_deletion_survives_a_rename_before_the_next_sync() {
+        let dir = std::env::temp_dir().join(format!("ondes-retire-renomme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = Store::new(None, vec![]);
+        let mut b = Store::new(None, vec![]);
+        a.share(Some(dir.clone()), "Mac A");
+        b.share(Some(dir.clone()), "Mac B");
+        b.note(track(1_000, "Salon", "Ruckus"));
+        a.sync();
+        a.forget(&a.entries[0].clone());
+        a.renamed(2_000, "Salon", "Bureau");
+        assert!(a.entries.is_empty());
+        b.sync();
+        assert!(b.entries.is_empty());
+        assert!(read(&dir.join(mac_file("Mac B"))).unwrap().is_empty());
+        assert!(b.note(track(2_100, "Bureau", "Ruckus")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_listen_in_a_reused_room_keeps_the_other_room() {
+        let dir = std::env::temp_dir().join(format!("ondes-reused-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = Store::new(None, vec![]);
+        let mut b = Store::new(None, vec![]);
+        a.share(Some(dir.clone()), "Mac A");
+        b.share(Some(dir.clone()), "Mac B");
+        b.note(track(1_000, "Cuisine", "Ruckus"));
+        b.note(track(1_030, "Salon", "Ruckus"));
+        a.sync();
+        a.renamed(2_000, "Salon", "Bureau");
+        a.renamed(3_000, "Cuisine", "Salon");
+        a.forget(&track(1_000, "Salon", "Ruckus"));
+        assert_eq!(a.entries, [track(1_030, "Bureau", "Ruckus")]);
+        b.sync();
+        assert_eq!(b.entries, [track(1_030, "Bureau", "Ruckus")]);
+        assert_eq!(
+            read(&dir.join(mac_file("Mac B"))).unwrap(),
+            [track(1_030, "Salon", "Ruckus")]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_rename_also_removes_the_local_copy() {
+        let dir = std::env::temp_dir().join(format!("ondes-retire-tard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new(Some(dir.join("historique.tsv")), vec![]);
+        store.note(track(1_000, "Salon", "Ruckus"));
+        store.forget(&track(1_000, "Bureau", "Ruckus"));
+        store.renamed(1_050, "Salon", "Bureau");
+        assert!(read_back(&dir).is_empty());
+        assert!(!store.note(track(1_060, "Salon", "Ruckus")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_listening_taken_out_leaves_the_history_and_its_file() {
         let dir = std::env::temp_dir().join(format!("ondes-retire-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1209,7 +1432,7 @@ mod tests {
         // Heard again later, it counts again.
         assert!(store.note(track(1_900, "Salon", "Ruckus")));
         // And after a restart, what was taken out stays out.
-        let mut own = read(&path);
+        let mut own = read(&path).unwrap();
         own.reverse();
         let reopened = Store::new(Some(path), own);
         assert_eq!(titles(&reopened.entries), ["Ruckus", "Midnight Walk"]);
@@ -1317,6 +1540,108 @@ mod tests {
         a.share(None, "Mac A");
         assert_eq!(a.sharing(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_keeps_what_was_last_read() {
+        let dir = std::env::temp_dir().join(format!("ondes-illisible-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = dir.join("partage");
+        let mut a = Store::new(Some(dir.join("historique.tsv")), Vec::new());
+        a.share(Some(shared.clone()), "Mac A");
+        let mut b = Store::new(None, Vec::new());
+        b.share(Some(shared.clone()), "Mac B");
+        assert!(a.note(track(1_000, "Salon", "Ruckus")));
+        assert!(b.note(track(2_000, "Bureau", "Midnight Walk")));
+        assert!(a.sync());
+        let titles = |store: &Store| -> Vec<String> {
+            store.entries.iter().map(|e| e.title.clone()).collect()
+        };
+        // A folder in its place: reading it fails.
+        let theirs = shared.join(mac_file("Mac B"));
+        std::fs::remove_file(&theirs).unwrap();
+        std::fs::create_dir(&theirs).unwrap();
+        assert!(!a.sync());
+        assert_eq!(titles(&a), ["Midnight Walk", "Ruckus"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_history_keeps_the_listens_that_can_be_read() {
+        let dir = std::env::temp_dir().join(format!("ondes-abime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("historique.tsv");
+        let heard = track(1_000, "Salon", "Ruckus");
+        // Bytes that are not text, then a line cut short.
+        let mut damaged = (heard.line() + "\n").into_bytes();
+        damaged.extend(b"\xff\xfe\n2000\ttrack\tBur");
+        std::fs::write(&path, damaged).unwrap();
+        let mut store = Store::open_path(Some(path.clone()));
+        assert_eq!(store.entries, std::slice::from_ref(&heard));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), heard.line() + "\n");
+        let next = track(2_000, "Bureau", "Midnight Walk");
+        assert!(store.note(next.clone()));
+        assert_eq!(Store::open_path(Some(path)).entries, [next, heard]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rewrite_that_fails_leaves_the_history_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("ondes-plein-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("historique.tsv");
+        // A folder where the new file is prepared: writing it fails.
+        std::fs::create_dir_all(dir.join("historique.tsv.tmp")).unwrap();
+        let heard = track(1_000, "Salon", "Ruckus");
+        let damaged = heard.line() + "\n2000\ttrack\tBur";
+        std::fs::write(&path, &damaged).unwrap();
+        assert_eq!(Store::open_path(Some(path.clone())).entries, [heard]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_history_that_cannot_be_opened_is_set_aside_for_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("ondes-illisible-ici-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("historique.tsv");
+        // A folder in its place: reading it fails.
+        std::fs::create_dir_all(&path).unwrap();
+        let mut store = Store::open_path(Some(path.clone()));
+        assert!(dir.join("historique.illisible").is_dir());
+        let heard = track(1_000, "Salon", "Ruckus");
+        assert!(store.note(heard.clone()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), heard.line() + "\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_a_long_history_keeps_its_newest_entries() {
+        let dir = std::env::temp_dir().join(format!("ondes-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("historique.tsv");
+        let one_too_many: String = (0..=5_000)
+            .map(|at| track(at, "Salon", "Ruckus").line() + "\n")
+            .collect();
+        std::fs::write(&path, one_too_many).unwrap();
+        let store = Store::open_path(Some(path.clone()));
+        assert_eq!(store.entries.len(), 5_000);
+        assert_eq!(read(&path).unwrap().first().map(|e| e.at), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shared_folder_that_goes_away_shows_in_the_sharing() {
+        let dir = std::env::temp_dir().join(format!("ondes-partage-perdu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new(None, Vec::new());
+        store.share(Some(dir.clone()), "Mac A");
+        assert!(store.sharing().is_some_and(|sharing| sharing.reachable));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(store.sync());
+        assert!(store.sharing().is_some_and(|sharing| !sharing.reachable));
     }
 
     #[test]

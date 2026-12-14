@@ -1363,13 +1363,13 @@ impl Worker {
         self.note(heard);
     }
 
-    /// Keeps what was heard and shows the history again if it grew.
+    /// Keeps what was heard and shows the history again if it changed.
     fn note(&mut self, entries: Vec<history::Entry>) {
-        let mut added = false;
+        let mut changed = false;
         for entry in entries {
-            added |= self.history.note(entry);
+            changed |= self.history.note(entry);
         }
-        if added {
+        if changed {
             self.publish_history();
         }
     }
