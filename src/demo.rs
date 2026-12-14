@@ -543,6 +543,12 @@ pub fn respond(model: &mut Model, command: &Command) {
             set_now(model, id, now);
             model.pending.remove(&format!("track:{id}"));
         }
+        Command::Enqueue(id, ..)
+        | Command::RemoveTrack(id, _)
+        | Command::MoveTrack(id, ..)
+        | Command::ClearQueue(id) => {
+            model.pending.remove(&format!("queue:{id}"));
+        }
         Command::Join(room, target) => {
             model.moves.remove(room);
             model.move_room(room, Some(target));

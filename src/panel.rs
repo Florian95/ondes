@@ -152,7 +152,7 @@ fn queue(app: &mut App, ui: &mut Ui, group: &Group) {
         return;
     }
     let total: u32 = items.iter().filter_map(|i| i.duration).sum();
-    let editing = app.model.busy(&format!("queue:{}", group.id));
+    let editing = app.model.editing_queue(&group.id);
     ui.add_space(10.0);
     padded(ui, |ui| {
         ui.horizontal(|ui| {

@@ -287,7 +287,7 @@ pub fn menu(app: &mut App, ui: &mut Ui, playable: &Playable) {
         }
         if let Some((group, number)) = &playable.queued {
             // Positions shift with each removal: one at a time.
-            let free = !app.model.busy(&format!("queue:{group}"));
+            let free = !app.model.editing_queue(group);
             if ui
                 .add_enabled(
                     free,
