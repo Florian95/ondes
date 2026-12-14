@@ -348,6 +348,10 @@ impl Model {
         self.groups.iter().find(|g| g.id == id)
     }
 
+    fn leads_group(&self, uuid: &str) -> bool {
+        self.group(uuid).is_some_and(|group| group.rooms.len() > 1)
+    }
+
     pub fn rooms(&self) -> impl Iterator<Item = &Room> {
         self.groups.iter().flat_map(|g| g.rooms.iter())
     }
@@ -525,7 +529,19 @@ pub struct Engine {
 /// the background.
 enum Message {
     Command(Command),
+    /// Already applied in the demo, still sent to real speakers.
+    PredictedTransfer(Command),
     Read(Instant, Vec<(Due, Reading)>),
+}
+
+impl Message {
+    fn respond_in_demo(self, model: &Mutex<Model>) {
+        if let Self::Command(command) = self
+            && let Ok(mut model) = model.lock()
+        {
+            crate::demo::respond(&mut model, &command);
+        }
+    }
 }
 
 impl Engine {
@@ -550,16 +566,14 @@ impl Engine {
     /// `demo::respond` instead of players.
     pub fn demo(ctx: egui::Context, model: Model) -> Self {
         let model = Arc::new(Mutex::new(model));
-        let (commands, receiver) = channel();
+        let (commands, receiver) = channel::<Message>();
         let shared = Arc::clone(&model);
         let worker_ctx = ctx.clone();
         std::thread::Builder::new()
             .name("demo".into())
             .spawn(move || {
                 while let Ok(message) = receiver.recv() {
-                    if let (Message::Command(command), Ok(mut model)) = (message, shared.lock()) {
-                        crate::demo::respond(&mut model, &command);
-                    }
+                    message.respond_in_demo(&shared);
                     worker_ctx.request_repaint();
                 }
             })
@@ -574,16 +588,22 @@ impl Engine {
     /// Shows what the command changes at once, then hands it to the
     /// worker: a click never waits for the players to answer.
     pub fn send(&self, command: Command) {
-        if let Ok(mut model) = self.model.lock() {
-            if !model.accepts(&command) {
-                return;
-            }
-            predict(&mut model, &command);
+        let Ok(mut model) = self.model.lock() else {
+            return;
+        };
+        if !model.accepts(&command) {
+            return;
         }
+        let message = if predict(&mut model, &command) {
+            Message::PredictedTransfer(command)
+        } else {
+            Message::Command(command)
+        };
+        drop(model);
         // A click from the tray or a media key brings no egui event.
         self.ctx.request_repaint();
         // The worker only stops with the app.
-        let _ = self.commands.send(Message::Command(command));
+        let _ = self.commands.send(message);
     }
 
     pub fn snapshot(&self) -> Model {
@@ -740,7 +760,9 @@ impl Worker {
                     let mut passes = Vec::new();
                     for message in std::iter::once(first).chain(self.receiver.try_iter()) {
                         match message {
-                            Message::Command(command) => commands.push(command),
+                            Message::Command(command) | Message::PredictedTransfer(command) => {
+                                commands.push(command)
+                            }
                             Message::Read(started, readings) => passes.push((started, readings)),
                         }
                     }
@@ -1748,8 +1770,9 @@ fn listen(
 
 /// What a command changes, shown before the players answer: the value
 /// it sets, held against readings for a while, or the action marked
-/// pending until a reading confirms it.
-fn predict(model: &mut Model, command: &Command) {
+/// pending until a reading confirms it. Returns whether the demo can
+/// skip its reply because the transfer already happened.
+fn predict(model: &mut Model, command: &Command) -> bool {
     match command {
         Command::ForgetHeard(entry) => {
             let left = model.history.iter().filter(|e| *e != entry).cloned();
@@ -1833,9 +1856,15 @@ fn predict(model: &mut Model, command: &Command) {
             model.hold("topology".to_string());
             edit_room(model, uuid, |r| r.name = to.clone());
         }
-        Command::Transfer(id, to, _) => transfer(model, id, to),
-        Command::Join(uuid, coordinator) => move_room(model, uuid, Some(coordinator)),
-        Command::Leave(uuid) => move_room(model, uuid, None),
+        Command::Transfer(id, to, _) => {
+            model.hold("topology".to_string());
+            if !model.leads_group(to) {
+                model.transfer(id, to);
+                return true;
+            }
+        }
+        Command::Join(uuid, coordinator) => predict_move(model, uuid, Some(coordinator)),
+        Command::Leave(uuid) => predict_move(model, uuid, None),
         Command::Enqueue(id, ..) | Command::RemoveTrack(id, _) => {
             model.ask(format!("queue:{id}"), id, None);
         }
@@ -1865,6 +1894,7 @@ fn predict(model: &mut Model, command: &Command) {
         }
         _ => {}
     }
+    false
 }
 
 /// The group or room a command acts on.
@@ -1992,22 +2022,15 @@ fn edit_audio(model: &mut Model, uuid: &str, edit: impl FnOnce(&mut Audio)) {
 
 /// Moves a room into a group, or into a group of its own, before the
 /// players confirm it.
-fn move_room(model: &mut Model, uuid: &str, into: Option<&str>) {
+fn predict_move(model: &mut Model, uuid: &str, into: Option<&str>) {
     model.hold("topology".to_string());
     model.moves.insert(
         uuid.to_string(),
         (into.unwrap_or(uuid).to_string(), Instant::now()),
     );
-    let Some(room) = model.rooms().find(|r| r.uuid == uuid).cloned() else {
-        return;
-    };
-    for group in &mut model.groups {
-        group.rooms.retain(|r| r.uuid != uuid);
-    }
-    model.groups.retain(|g| !g.rooms.is_empty());
-    match into.and_then(|id| group(model, id)) {
-        Some(group) => group.rooms.push(room),
-        None => model.groups.push(Group::alone(room)),
+    // Only the players know which room will lead the group left behind.
+    if !model.leads_group(uuid) {
+        model.move_room(uuid, into);
     }
 }
 
@@ -2023,32 +2046,52 @@ fn behind(topology: &[TopologyGroup], moves: &HashMap<String, (String, Instant)>
     })
 }
 
-/// What plays in a group shows in the room it moves to, alone; the
-/// group's other rooms each stand alone.
-fn transfer(model: &mut Model, id: &str, to: &str) {
-    let Some(source) = model.group(id).cloned() else {
-        return;
-    };
-    let Some(room) = model.rooms().find(|r| r.uuid == to).cloned() else {
-        return;
-    };
-    model.hold("topology".to_string());
-    for group in &mut model.groups {
-        group
-            .rooms
-            .retain(|r| r.uuid != to && !source.rooms.iter().any(|s| s.uuid == r.uuid));
+impl Model {
+    fn take_room(&mut self, uuid: &str) -> Option<Room> {
+        let (group, at) = self.groups.iter_mut().find_map(|group| {
+            let at = group.rooms.iter().position(|r| r.uuid == uuid)?;
+            Some((group, at))
+        })?;
+        let room = group.rooms.remove(at);
+        if group.rooms.is_empty() {
+            self.groups.retain(|g| !g.rooms.is_empty());
+        } else if group.id == uuid {
+            // The demo lets the next room take over.
+            group.id = group.rooms[0].uuid.clone();
+        }
+        Some(room)
     }
-    model.groups.retain(|g| !g.rooms.is_empty());
-    for left in source.rooms.iter().filter(|r| r.uuid != to) {
-        model.groups.push(Group::alone(left.clone()));
+
+    pub(crate) fn move_room(&mut self, uuid: &str, into: Option<&str>) {
+        let Some(room) = self.take_room(uuid) else {
+            return;
+        };
+        match into.and_then(|id| group(self, id)) {
+            Some(group) => group.rooms.push(room),
+            None => self.groups.push(Group::alone(room)),
+        }
     }
-    model.groups.push(Group {
-        id: to.to_string(),
-        volume: room.volume,
-        rooms: vec![room],
-        sleep: None,
-        ..source
-    });
+
+    /// The destination takes the music. The other rooms each stand alone.
+    pub(crate) fn transfer(&mut self, id: &str, to: &str) {
+        let Some(source) = self.group(id).cloned() else {
+            return;
+        };
+        let Some(room) = self.take_room(to) else {
+            return;
+        };
+        self.groups.retain(|g| g.id != id);
+        for left in source.rooms.iter().filter(|r| r.uuid != to) {
+            self.groups.push(Group::alone(left.clone()));
+        }
+        self.groups.push(Group {
+            id: to.to_string(),
+            volume: room.volume,
+            rooms: vec![room],
+            sleep: None,
+            ..source
+        });
+    }
 }
 
 /// Each room of a group, by UUID and address.
@@ -2553,6 +2596,62 @@ mod tests {
             .group(id)
             .map(|g| g.rooms.iter().map(|r| r.name.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn moving_a_coordinator_waits_for_the_players_to_name_its_successor() {
+        let mut model = house();
+        let join = Command::Join("g".into(), "salon".into());
+        predict(&mut model, &join);
+        assert!(model.moving("g"));
+        assert_eq!(rooms_of(&model, "g"), ["Bureau", "Cuisine"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon"]);
+        assert!(!behind(
+            &topology(&[&["cuisine"], &["salon", "g"]]),
+            &model.moves
+        ));
+
+        crate::demo::respond(&mut model, &join);
+        assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon", "Bureau"]);
+        assert!(model.group("g").is_none());
+    }
+
+    #[test]
+    fn joining_a_room_does_not_repeat_a_demo_transfer() {
+        let mut model = house();
+        model.move_room("cuisine", None);
+        let (commands, receiver) = channel();
+        let engine = Engine {
+            model: Arc::new(Mutex::new(model)),
+            commands,
+            ctx: egui::Context::default(),
+        };
+        engine.send(Command::Transfer("g".into(), "salon".into(), vec![]));
+        engine.send(Command::Join("cuisine".into(), "salon".into()));
+        for message in receiver.try_iter() {
+            message.respond_in_demo(&engine.model);
+        }
+        let model = engine.snapshot();
+        assert_eq!(model.group("salon").unwrap().now.title, "Avant");
+        assert_eq!(rooms_of(&model, "salon"), ["Salon", "Cuisine"]);
+    }
+
+    #[test]
+    fn a_transfer_to_another_coordinator_keeps_group_ids_unique() {
+        let mut model = house();
+        model.groups[1].now.title = "Musique".into();
+        let transfer = Command::Transfer("salon".into(), "g".into(), vec![]);
+        predict(&mut model, &transfer);
+        assert_eq!(model.groups.len(), 2);
+        assert_eq!(rooms_of(&model, "g"), ["Bureau", "Cuisine"]);
+        assert_eq!(model.group("salon").unwrap().now.title, "Musique");
+
+        crate::demo::respond(&mut model, &transfer);
+        assert_eq!(rooms_of(&model, "g"), ["Bureau"]);
+        assert_eq!(model.group("g").unwrap().now.title, "Musique");
+        assert_eq!(rooms_of(&model, "cuisine"), ["Cuisine"]);
+        assert_eq!(rooms_of(&model, "salon"), ["Salon"]);
     }
 
     #[test]
