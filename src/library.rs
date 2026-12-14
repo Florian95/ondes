@@ -102,6 +102,8 @@ pub struct Shelf {
     pub offered: Vec<(u32, String)>,
     pub search: Arc<Search>,
     pub folders: HashMap<Place, Arc<Folder>>,
+    /// Replies from before a sign-out belong to the previous account.
+    sessions: HashMap<u32, u64>,
     /// What tracks and streams are made of, by their address; none when
     /// it could not be read.
     pub qualities: HashMap<String, Option<crate::quality::Quality>>,
@@ -110,6 +112,32 @@ pub struct Shelf {
 impl Shelf {
     pub fn service(&self, id: u32) -> Option<&Source> {
         self.services.iter().find(|s| s.id == id)
+    }
+
+    pub fn session(&self, id: u32) -> u64 {
+        self.sessions.get(&id).copied().unwrap_or_default()
+    }
+
+    fn finish_folder(&mut self, place: Place, session: u64, answer: Result<Page, String>) {
+        if self.session(place.0) != session {
+            return;
+        }
+        if let Some(folder) = self.folders.get_mut(&place) {
+            let folder = Arc::make_mut(folder);
+            match answer {
+                Ok(page) => folder.page = Some(page),
+                Err(error) => folder.error = Some(error),
+            }
+        }
+    }
+
+    fn finish_batch(&mut self, session: u64, batch: Arc<Batch>) {
+        let current = self.session(batch.service) == session;
+        let search = Arc::make_mut(&mut self.search);
+        search.pending = search.pending.saturating_sub(1);
+        if current {
+            search.batches.push(batch);
+        }
     }
 }
 
@@ -168,17 +196,9 @@ pub struct Library {
 
 impl Library {
     pub fn start(ctx: egui::Context) -> Self {
-        let state = Arc::new(Mutex::new(Shelf::default()));
         let (asks, receiver) = channel();
-        let shared = Shared {
-            state: Arc::clone(&state),
-            ctx,
-            caller: Mutex::new(None),
-            services: Mutex::new(HashMap::new()),
-            tokens: Mutex::new(Tokens::open()),
-            added: Mutex::new(Added::open()),
-            generation: AtomicU64::new(0),
-        };
+        let shared = Shared::new(ctx, Tokens::open(), Added::open());
+        let state = Arc::clone(&shared.state);
         std::thread::Builder::new()
             .name("services".into())
             .spawn(move || run(Arc::new(shared), receiver))
@@ -224,6 +244,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(ctx: egui::Context, tokens: Tokens, added: Added) -> Self {
+        Self {
+            state: Arc::default(),
+            ctx,
+            caller: Mutex::new(None),
+            services: Mutex::default(),
+            tokens: Mutex::new(tokens),
+            added: Mutex::new(added),
+            generation: AtomicU64::new(0),
+        }
+    }
+
     fn edit(&self, edit: impl FnOnce(&mut Shelf)) {
         if let Ok(mut state) = self.state.lock() {
             edit(&mut state);
@@ -241,33 +273,64 @@ impl Shared {
 
     fn set_access(&self, id: u32, access: Access) {
         self.edit(|shelf| {
+            if access == Access::SignIn {
+                *shelf.sessions.entry(id).or_default() += 1;
+                shelf.folders.retain(|(service, _), _| *service != id);
+                Arc::make_mut(&mut shelf.search)
+                    .batches
+                    .retain(|batch| batch.service != id);
+            }
             if let Some(source) = shelf.services.iter_mut().find(|s| s.id == id) {
                 source.access = access;
             }
         });
     }
 
-    /// Runs a call with the service's token, keeping a renewed token
-    /// and forgetting one the service refused.
+    fn sign_out(&self, id: u32) {
+        if let Ok(mut tokens) = self.tokens.lock() {
+            tokens.remove(id);
+            self.set_access(id, Access::SignIn);
+        }
+    }
+
+    /// Check the attempt and apply the reply under the same lock as cancellation.
+    fn update_link(
+        &self,
+        id: u32,
+        attempt: u64,
+        update: impl FnOnce(&mut Tokens) -> Access,
+    ) -> bool {
+        let Ok(mut tokens) = self.tokens.lock() else {
+            return false;
+        };
+        if !tokens.current(id, attempt) {
+            return false;
+        }
+        self.set_access(id, update(&mut tokens));
+        true
+    }
+
+    /// A concurrent call may have replaced or removed the token in the meantime.
     fn with_token<T>(
         &self,
-        known: &Known,
+        id: u32,
         call: impl FnOnce(&mut Option<Token>) -> Result<T, Failure>,
     ) -> Result<T, String> {
-        let id = known.service.id;
-        let mut token = self.tokens.lock().ok().and_then(|t| t.get(id));
-        let before = token.clone();
+        let before = self.tokens.lock().ok().and_then(|t| t.get(id));
+        let mut token = before.clone();
         let result = call(&mut token);
-        if token != before
-            && let (Some(token), Ok(mut tokens)) = (token, self.tokens.lock())
+        let refused = matches!(result, Err(Failure::SignedOut));
+        if before.is_some()
+            && (refused || token != before)
+            && let Ok(mut tokens) = self.tokens.lock()
+            && tokens.get(id) == before
         {
-            tokens.set(id, token);
-        }
-        if matches!(result, Err(Failure::SignedOut)) && known.service.auth != Auth::Anonymous {
-            if let Ok(mut tokens) = self.tokens.lock() {
+            if refused {
                 tokens.remove(id);
+                self.set_access(id, Access::SignIn);
+            } else if let Some(token) = token {
+                tokens.set(id, token);
             }
-            self.set_access(id, Access::SignIn);
         }
         result.map_err(String::from)
     }
@@ -278,9 +341,7 @@ fn run(shared: Arc<Shared>, asks: Receiver<Ask>) {
     let mut player = String::new();
     while let Ok(ask) = asks.recv() {
         match ask {
-            Ask::Setup { ip, mut services } => {
-                services.sort_unstable();
-                services.dedup();
+            Ask::Setup { ip, services } => {
                 if services == wanted && shared.caller().is_some() {
                     continue;
                 }
@@ -313,7 +374,7 @@ fn run(shared: Arc<Shared>, asks: Receiver<Ask>) {
                                 return;
                             };
                             shared
-                                .with_token(&known, |token| {
+                                .with_token(id, |token| {
                                     caller.media_uri(&known.service, token, &item)
                                 })
                                 .ok()
@@ -326,23 +387,20 @@ fn run(shared: Arc<Shared>, asks: Receiver<Ask>) {
                 });
             }
             Ask::SignIn(id) => {
+                let Ok(mut tokens) = shared.tokens.lock() else {
+                    continue;
+                };
+                let attempt = tokens.next_attempt(id);
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || sign_in(&shared, id));
+                std::thread::spawn(move || sign_in(&shared, id, attempt));
             }
-            Ask::SignOut(id) => {
-                if let Ok(mut tokens) = shared.tokens.lock() {
-                    tokens.remove(id);
-                }
-                shared.set_access(id, Access::SignIn);
-            }
+            Ask::SignOut(id) => shared.sign_out(id),
             Ask::Add(id) | Ask::Remove(id) => {
                 if let Ok(mut added) = shared.added.lock() {
                     added.set(id, matches!(ask, Ask::Add(_)));
                 }
-                if let Ask::Remove(id) = ask
-                    && let Ok(mut tokens) = shared.tokens.lock()
-                {
-                    tokens.remove(id);
+                if let Ask::Remove(id) = ask {
+                    shared.sign_out(id);
                 }
                 if let Err(error) = setup(&shared, &player, &wanted) {
                     shared.edit(|s| s.error = Some(error));
@@ -427,24 +485,15 @@ fn setup(shared: &Shared, ip: &str, wanted: &[u32]) -> Result<(), String> {
             known.insert(k.service.id, k.clone());
         }
     }
-    let previous: HashMap<u32, Access> = shared
-        .state
-        .lock()
-        .map(|s| {
-            s.services
-                .iter()
-                .map(|s| (s.id, s.access.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
     let mut sources: Vec<Source> = read
         .iter()
         .map(|k| {
-            let access = match previous.get(&k.service.id) {
-                Some(access @ Access::Waiting(_)) => access.clone(),
-                _ if k.service.auth == Auth::Anonymous => Access::Open,
-                _ if signed_in.contains(&k.service.id) => Access::Ready,
-                _ => Access::SignIn,
+            let access = if k.service.auth == Auth::Anonymous {
+                Access::Open
+            } else if signed_in.contains(&k.service.id) {
+                Access::Ready
+            } else {
+                Access::SignIn
             };
             Source {
                 id: k.service.id,
@@ -455,7 +504,6 @@ fn setup(shared: &Shared, ip: &str, wanted: &[u32]) -> Result<(), String> {
             }
         })
         .collect();
-    sources.sort_by_key(|s| (!s.access.usable(), s.name.to_lowercase()));
     let mut offered: Vec<(u32, String)> = shared
         .services
         .lock()
@@ -469,6 +517,13 @@ fn setup(shared: &Shared, ip: &str, wanted: &[u32]) -> Result<(), String> {
         .unwrap_or_default();
     offered.sort_by_key(|(_, name)| name.to_lowercase());
     shared.edit(|shelf| {
+        // A sign-in or renewal may have finished while the manifests loaded.
+        for source in &mut sources {
+            if let Some(previous) = shelf.service(source.id) {
+                source.access = previous.access.clone();
+            }
+        }
+        sources.sort_by_key(|s| (!s.access.usable(), s.name.to_lowercase()));
         shelf.services = sources;
         shelf.offered = offered;
         shelf.ready = true;
@@ -482,27 +537,28 @@ fn setup(shared: &Shared, ip: &str, wanted: &[u32]) -> Result<(), String> {
 fn search(shared: &Arc<Shared>, term: String, scope: Option<u32>, kind: Option<Kind>) {
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let term = term.trim().to_string();
-    let usable: Vec<u32> = shared
+    let usable: Vec<_> = shared
         .state
         .lock()
-        .map(|s| {
-            s.services
+        .map(|shelf| {
+            shelf
+                .services
                 .iter()
                 .filter(|s| s.access.usable() && scope.is_none_or(|id| id == s.id))
-                .map(|s| s.id)
+                .map(|s| (s.id, shelf.session(s.id)))
                 .collect()
         })
         .unwrap_or_default();
     let caller = shared.caller();
     let mut requests = Vec::new();
     if !term.is_empty() && caller.is_some() {
-        for id in usable {
+        for (id, session) in usable {
             let Some(known) = shared.known(id) else {
                 continue;
             };
             for (category, mapped) in &known.categories {
                 if kind.is_none_or(|k| k == *category) {
-                    requests.push((known.clone(), *category, mapped.clone()));
+                    requests.push((known.clone(), session, *category, mapped.clone()));
                 }
             }
         }
@@ -522,13 +578,13 @@ fn search(shared: &Arc<Shared>, term: String, scope: Option<u32>, kind: Option<K
     };
     // A wide search shows a few of each; a narrow one shows more.
     let count = if kind.is_some() { 40 } else { 8 };
-    for (known, category, mapped) in requests {
+    for (known, session, category, mapped) in requests {
         let shared = Arc::clone(shared);
         let caller = caller.clone();
         let term = term.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let answer = shared.with_token(&known, |token| {
+            let answer = shared.with_token(known.service.id, |token| {
                 caller.search(&known.service, token, &mapped, &term, count)
             });
             let millis = started.elapsed().as_millis() as u32;
@@ -549,9 +605,7 @@ fn search(shared: &Arc<Shared>, term: String, scope: Option<u32>, kind: Option<K
                 if shared.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let search = Arc::make_mut(&mut shelf.search);
-                search.batches.push(batch);
-                search.pending = search.pending.saturating_sub(1);
+                shelf.finish_batch(session, batch);
             });
         });
     }
@@ -596,8 +650,11 @@ fn fetch_folder(
     + Send
     + 'static,
 ) {
-    let mut fresh = false;
+    let mut session = None;
     shared.edit(|shelf| {
+        if !shelf.service(place.0).is_some_and(|s| s.access.usable()) {
+            return;
+        }
         let used = shelf.folders.values().map(|f| f.used).max().unwrap_or(0) + 1;
         if let Some(kept) = shelf.folders.get_mut(&place)
             && kept.error.is_none()
@@ -605,7 +662,7 @@ fn fetch_folder(
             Arc::make_mut(kept).used = used;
             return;
         }
-        fresh = true;
+        session = Some(shelf.session(place.0));
         if shelf.folders.len() >= KEPT_FOLDERS
             && let Some(oldest) = shelf
                 .folders
@@ -624,82 +681,58 @@ fn fetch_folder(
             }),
         );
     });
-    if !fresh {
-        return;
-    }
-    let finish = |shared: &Shared, place: Place, answer: Result<Page, String>| {
-        shared.edit(|shelf| {
-            let used = shelf.folders.get(&place).map_or(0, |f| f.used);
-            let (page, error) = match answer {
-                Ok(page) => (Some(page), None),
-                Err(error) => (None, Some(error)),
-            };
-            shelf
-                .folders
-                .insert(place, Arc::new(Folder { page, error, used }));
-        });
-    };
+    let Some(session) = session else { return };
     let (Some(caller), Some(known)) = (shared.caller(), shared.known(place.0)) else {
-        finish(
-            shared,
-            place,
-            Err(l("Services pas encore lus", "Services not read yet").into()),
-        );
+        let error = l("Services pas encore lus", "Services not read yet");
+        shared.edit(|s| s.finish_folder(place, session, Err(error.into())));
         return;
     };
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
-        let answer = shared.with_token(&known, |token| load(&caller, &known, token));
-        finish(&shared, place, answer);
+        let answer = shared.with_token(known.service.id, |token| load(&caller, &known, token));
+        shared.edit(|s| s.finish_folder(place, session, answer));
     });
 }
 
 /// Opens the service's sign-in page in the browser, then asks every few
 /// seconds for ten minutes whether its owner signed in.
-fn sign_in(shared: &Shared, id: u32) {
+fn sign_in(shared: &Shared, id: u32, attempt: u64) {
     let (Some(caller), Some(known)) = (shared.caller(), shared.known(id)) else {
         return;
     };
     let link: Link = match caller.begin_link(&known.service) {
         Ok(link) => link,
         Err(error) => {
-            shared.set_access(id, Access::Failed(error));
+            shared.update_link(id, attempt, |_| Access::Failed(error));
             return;
         }
     };
-    shared.set_access(id, Access::Waiting(link.url.clone()));
+    if !shared.update_link(id, attempt, |_| Access::Waiting(link.url.clone())) {
+        return;
+    }
     open_in_browser(&link.url);
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(600) {
         std::thread::sleep(Duration::from_secs(3));
-        let still_waiting = shared
-            .state
-            .lock()
-            .ok()
-            .and_then(|s| {
-                s.service(id)
-                    .map(|s| matches!(s.access, Access::Waiting(_)))
-            })
-            .unwrap_or(false);
-        if !still_waiting {
+        if !shared.tokens.lock().is_ok_and(|t| t.current(id, attempt)) {
             return;
         }
         match caller.finish_link(&known.service, &link) {
             Ok(token) => {
-                if let Ok(mut tokens) = shared.tokens.lock() {
+                shared.update_link(id, attempt, |tokens| {
                     tokens.set(id, token);
-                }
-                shared.set_access(id, Access::Ready);
+                    Access::Ready
+                });
                 return;
             }
             Err(Failure::NotLinkedYet) => {}
             Err(failure) => {
-                shared.set_access(id, Access::Failed(failure.into()));
+                shared.update_link(id, attempt, |_| Access::Failed(failure.into()));
                 return;
             }
         }
     }
-    shared.set_access(id, Access::SignIn);
+    shared.update_link(id, attempt, |_| Access::SignIn);
 }
 
 pub fn open_in_browser(url: &str) {
@@ -765,6 +798,7 @@ impl Added {
 struct Tokens {
     path: Option<PathBuf>,
     tokens: HashMap<u32, Token>,
+    attempts: HashMap<u32, u64>,
 }
 
 impl Tokens {
@@ -785,7 +819,21 @@ impl Tokens {
                     .collect()
             })
             .unwrap_or_default();
-        Self { path, tokens }
+        Self {
+            path,
+            tokens,
+            attempts: HashMap::new(),
+        }
+    }
+
+    fn next_attempt(&mut self, id: u32) -> u64 {
+        let attempt = self.attempts.entry(id).or_default();
+        *attempt += 1;
+        *attempt
+    }
+
+    fn current(&self, id: u32, attempt: u64) -> bool {
+        self.attempts.get(&id) == Some(&attempt)
     }
 
     fn get(&self, id: u32) -> Option<Token> {
@@ -802,6 +850,7 @@ impl Tokens {
     }
 
     fn remove(&mut self, id: u32) {
+        self.next_attempt(id);
         if self.tokens.remove(&id).is_some() {
             self.save();
         }
@@ -837,5 +886,158 @@ impl Tokens {
         if let Err(error) = written {
             log::warn!("comptes : {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(value: &str) -> Token {
+        Token {
+            token: value.into(),
+            key: String::new(),
+        }
+    }
+
+    fn service() -> Shared {
+        let tokens = Tokens {
+            path: None,
+            attempts: HashMap::new(),
+            tokens: HashMap::from([(1, token("first"))]),
+        };
+        let added = Added {
+            path: None,
+            ids: vec![],
+        };
+        let shared = Shared::new(egui::Context::default(), tokens, added);
+        shared.edit(|s| {
+            s.services.push(Source {
+                id: 1,
+                name: "Music".into(),
+                access: Access::Ready,
+                kinds: vec![],
+                added: false,
+            })
+        });
+        shared
+    }
+
+    fn playlists(service: u32) -> Arc<Batch> {
+        Arc::new(Batch {
+            service,
+            kind: Kind::Playlist,
+            entries: vec![Entry::default()],
+            millis: 1,
+            error: None,
+        })
+    }
+
+    fn folder(page: Option<Page>) -> Arc<Folder> {
+        Arc::new(Folder {
+            page,
+            error: None,
+            used: 1,
+        })
+    }
+
+    #[test]
+    fn signing_out_keeps_the_other_services_folders_and_results() {
+        let shared = service();
+        shared.edit(|s| {
+            for id in [1, 2] {
+                s.folders
+                    .insert((id, "root".into()), folder(Some(Page::default())));
+                s.finish_batch(s.session(id), playlists(id));
+            }
+        });
+        shared.sign_out(1);
+        let s = shared.state.lock().unwrap();
+        assert!(!s.folders.contains_key(&(1, "root".into())));
+        assert!(s.folders.contains_key(&(2, "root".into())));
+        assert_eq!(s.search.batches.len(), 1);
+        assert_eq!(s.search.batches[0].service, 2);
+    }
+
+    #[test]
+    fn late_pages_and_search_results_cannot_reach_the_next_account() {
+        let shared = service();
+        let place = (1, "root".to_string());
+        let old = shared.state.lock().unwrap().session(1);
+        let _ = shared.with_token(1, |_| Err::<(), _>(Failure::SignedOut));
+        let attempt = shared.tokens.lock().unwrap().next_attempt(1);
+        assert!(shared.update_link(1, attempt, |tokens| {
+            tokens.set(1, token("second"));
+            Access::Ready
+        }));
+        let mut s = shared.state.lock().unwrap();
+        s.folders.insert(place.clone(), folder(None));
+        Arc::make_mut(&mut s.search).pending = 1;
+        s.finish_folder(place.clone(), old, Ok(Page::default()));
+        s.finish_batch(old, playlists(1));
+        assert!(s.folders[&place].page.is_none());
+        assert!(s.search.batches.is_empty());
+        assert_eq!(s.search.pending, 0);
+        let current = s.session(1);
+        s.finish_folder(place.clone(), current, Ok(Page::default()));
+        assert!(s.folders[&place].page.is_some());
+    }
+
+    #[test]
+    fn a_late_refresh_cannot_restore_a_revoked_token() {
+        let shared = service();
+        shared
+            .with_token(1, |pending| {
+                shared.sign_out(1);
+                *pending = Some(token("renewed"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(shared.tokens.lock().unwrap().get(1).is_none());
+    }
+
+    #[test]
+    fn a_late_refusal_cannot_remove_a_renewed_token() {
+        let shared = service();
+        let result = shared.with_token(1, |_| {
+            shared
+                .with_token(1, |pending| {
+                    *pending = Some(token("renewed"));
+                    Ok(())
+                })
+                .unwrap();
+            Err::<(), _>(Failure::SignedOut)
+        });
+        assert!(result.is_err());
+        assert!(shared.tokens.lock().unwrap().get(1) == Some(token("renewed")));
+        assert_eq!(
+            shared.state.lock().unwrap().service(1).unwrap().access,
+            Access::Ready
+        );
+    }
+
+    #[test]
+    fn canceling_a_link_discards_its_reply_even_after_another_attempt() {
+        let shared = service();
+        shared.sign_out(1);
+        let first = shared.tokens.lock().unwrap().next_attempt(1);
+        assert!(shared.update_link(1, first, |_| Access::Waiting(String::new())));
+        shared.sign_out(1);
+        assert!(!shared.update_link(1, first, |_| Access::Ready));
+        let second = shared.tokens.lock().unwrap().next_attempt(1);
+        shared.update_link(1, first, |tokens| {
+            tokens.set(1, token("obsolete"));
+            Access::Ready
+        });
+        assert!(shared.tokens.lock().unwrap().get(1).is_none());
+        assert_eq!(
+            shared.state.lock().unwrap().service(1).unwrap().access,
+            Access::SignIn
+        );
+        shared.update_link(1, second, |tokens| {
+            tokens.set(1, token("current"));
+            Access::Ready
+        });
+        assert!(shared.tokens.lock().unwrap().get(1) == Some(token("current")));
     }
 }

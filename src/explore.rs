@@ -74,6 +74,18 @@ impl Default for Explore {
 }
 
 impl Explore {
+    pub fn forget_service(&mut self, id: u32) {
+        self.sent = None;
+        if self.trail.iter().any(|(service, _)| *service == id) {
+            self.trail.clear();
+            self.return_to = None;
+            self.asked = None;
+        }
+        if self.asked_top.as_ref().is_some_and(|p| p.0 == id) {
+            self.asked_top = None;
+        }
+    }
+
     /// Opens a folder named on the command line, for captures:
     /// "service|kind|id|title|subtitle|art".
     pub fn open_from(&mut self, folder: &str) {
