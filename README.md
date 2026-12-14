@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="#download">Download</a> ·
+  <a href="CHANGELOG.md">Release notes</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="DEMO.md">Demo mode</a> ·
   <a href="CONTRIBUTING.md">Contribute</a>
@@ -33,7 +34,7 @@ Ondes next to the Sonos app for Mac. In bold, what Ondes does better.
 | Rename a room | **Yes** | No, mobile app only |
 | Scenes (rooms and volumes saved under a name) | **Yes** | No |
 | **Playback** | | |
-| Sleep timer | **Yes, with an optional fade** | Yes |
+| Sleep timer | **Yes, with an optional fade that stops when you adjust the volume in Ondes** | Yes |
 | Stream format (codec, Hi-Res, Dolby Atmos) | **When it is certain, radios and TV included** | No |
 | Alarms | No | Yes |
 | **Music** | | |
@@ -86,6 +87,15 @@ and in the Sonos app for Mac 17.2.5.
   </tr>
 </table>
 
+You can add a music service from the Services view even if you have no
+Sonos favorites yet. Playback uses the account linked to your speakers.
+
+A scene selects the first available room in its saved order. When a sleep
+fade ends, Ondes restores the volume only in rooms still in the group.
+
+If Ondes loses contact with a speaker while updating the queue, it waits
+for the current track list before you can edit it again.
+
 Ondes does not replace the Sonos app for everything: setting up speakers,
 software updates, Trueplay and alarms stay there.
 
@@ -101,6 +111,9 @@ On Linux, download the `linux-x86_64` archive of the same release, extract it
 and run `./ondes`. It runs on 64-bit Intel and AMD PCs with glibc 2.35 or
 later (Ubuntu 22.04, Debian 12 and later). See [On Linux](#on-linux) for what
 differs from the Mac.
+
+After a connection drops, Ondes tries the speakers at their last known
+addresses before searching the local network again.
 
 ## Build it
 
@@ -152,7 +165,8 @@ search and browse, and to the App Store for the services' logos. There is
 no Ondes server and no telemetry. The history stays in
 `~/Library/Application Support/Ondes` (`~/.local/share/ondes` on Linux), or in
 your iCloud Drive if you share it between Macs. The access you give a music
-service stays on your computer.
+service stays on your computer. Removing its authorization clears that
+service's cached folders and search results.
 
 ## Contributing
 
