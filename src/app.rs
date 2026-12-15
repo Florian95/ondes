@@ -2139,6 +2139,20 @@ impl App {
         }
     }
 
+    /// A kept album's or playlist's page in Explore, when Ondes can read
+    /// its service.
+    pub fn open_kept(&mut self, item: &Item) {
+        if let Some((service, entry)) = catalog::kept_page(item)
+            && self
+                .shelf
+                .service(service)
+                .is_some_and(|s| s.access.usable())
+        {
+            self.explore.show_from(service, entry, View::Playing);
+            self.view = View::Explore;
+        }
+    }
+
     /// What a group plays, as something to act on; nothing for the TV
     /// and the inputs.
     /// Opens Explore on the song a radio airs.

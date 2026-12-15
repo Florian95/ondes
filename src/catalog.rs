@@ -292,6 +292,32 @@ pub fn service_item(uri: &str) -> Option<(u32, String)> {
     Some((service, if prefixed { id[8..].to_string() } else { id }))
 }
 
+/// A kept album or playlist as its service lists it, to open its page.
+/// None for a track, a station or a Sonos playlist.
+pub fn kept_page(item: &Item) -> Option<(u32, Entry)> {
+    let (service, id) = service_item(&item.uri)?;
+    // One word of the id says what it is: Qobuz's `album:0634904077969`,
+    // Spotify's `spotify:user:NAME:playlist:ID`.
+    let kind = id.split(':').find_map(|word| match word {
+        "album" => Some(Kind::Album),
+        "playlist" => Some(Kind::Playlist),
+        _ => None,
+    })?;
+    Some((
+        service,
+        Entry {
+            id,
+            title: item.title.clone(),
+            subtitle: item.artist.clone(),
+            art: item.art.clone(),
+            kind,
+            container: true,
+            can_play: true,
+            ..Entry::default()
+        },
+    ))
+}
+
 /// A web page for something on its service, to share it: Spotify's and
 /// Qobuz's, the two whose ids say what they are. None for the others.
 pub fn share_link(id: &str) -> Option<String> {
@@ -607,6 +633,57 @@ mod tests {
             "x-rincon-cpcontainer:1004206calbum%3A0634904077969?sid=31&flags=108&sn=3",
             &found.uri
         ));
+    }
+
+    #[test]
+    fn a_kept_album_or_playlist_has_a_page_on_its_service() {
+        let kept = |uri: &str| Item {
+            title: "OK Computer".into(),
+            artist: "Radiohead".into(),
+            art: Some("https://x/ok.jpg".into()),
+            uri: uri.into(),
+            ..Item::default()
+        };
+        // As the Sonos app keeps it: its own flags and upper-case escapes.
+        assert_eq!(
+            kept_page(&kept(
+                "x-rincon-cpcontainer:1004206calbum%3A0634904077969?sid=31&flags=108&sn=3"
+            )),
+            Some((
+                31,
+                Entry {
+                    id: "album:0634904077969".into(),
+                    title: "OK Computer".into(),
+                    subtitle: "Radiohead".into(),
+                    art: Some("https://x/ok.jpg".into()),
+                    kind: Kind::Album,
+                    container: true,
+                    can_play: true,
+                    ..Entry::default()
+                }
+            ))
+        );
+        let page = |uri: &str| kept_page(&kept(uri)).map(|(service, entry)| (service, entry.kind));
+        assert_eq!(
+            page(
+                "x-rincon-cpcontainer:1006206cspotify%3auser%3aflo%3aplaylist%3a4nwraBsKCSPIslOKj9532e?sid=9"
+            ),
+            Some((9, Kind::Playlist))
+        );
+        assert_eq!(
+            page("x-rincon-cpcontainer:1006206cplaylist%3a2734519?sid=31&flags=8300&sn=1"),
+            Some((31, Kind::Playlist))
+        );
+        // A station, a track and a Sonos playlist have no page.
+        assert_eq!(
+            page("x-sonosapi-stream:station%3aFIP?sid=585&flags=8232&sn=10"),
+            None
+        );
+        assert_eq!(
+            page("x-sonos-http:track%3a33933680%3a7.flac?sid=31&flags=8224&sn=1"),
+            None
+        );
+        assert_eq!(page("file:///jffs/settings/savedqueues.rsq#3"), None);
     }
 
     #[test]

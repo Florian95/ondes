@@ -533,8 +533,8 @@ fn favorites(app: &mut App, ui: &mut Ui, group: &Group) {
     padded(ui, |ui| {
         ui.add(
             Label::new(match lang() {
-                Lang::Fr => format!("Un clic lance la lecture dans {}.", group.name()),
-                Lang::En => format!("Click to play in {}.", group.name()),
+                Lang::Fr => format!("Double-clic pour écouter dans {}.", group.name()),
+                Lang::En => format!("Double-click to play in {}.", group.name()),
             })
             .font(TextRole::Subheadline)
             .color(theme.muted_foreground),
@@ -578,9 +578,12 @@ fn favorites(app: &mut App, ui: &mut Ui, group: &Group) {
                     });
                     let playable = Playable::item(item.clone(), View::Playing);
                     actions::attach(app, &shown, &playable);
-                    if shown.response.clicked() {
+                    // The second click of a double click is a click too.
+                    if shown.response.double_clicked() {
                         app.engine
                             .send(Command::PlayItem(group.id.clone(), item.clone()));
+                    } else if shown.response.clicked() {
+                        app.open_kept(item);
                     }
                 }
             }
