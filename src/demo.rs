@@ -549,6 +549,9 @@ pub fn respond(model: &mut Model, command: &Command) {
         | Command::ClearQueue(id) => {
             model.pending.remove(&format!("queue:{id}"));
         }
+        Command::AddFavorite(..) | Command::RemoveFavorite(..) => {
+            model.pending.remove("fav");
+        }
         Command::Join(room, target) => {
             model.moves.remove(room);
             model.move_room(room, Some(target));

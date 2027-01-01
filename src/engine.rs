@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::{self, Playing};
 use crate::history::{self, Store};
 use crate::i18n::{Lang, l};
-use crate::sonos::{Client, Item, Media, Member, Position, TopologyGroup, discover};
+use crate::sonos::{Client, Item, Media, Member, Position, TopologyGroup, discover, refusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Playback {
@@ -289,7 +289,6 @@ pub struct Model {
 /// An action the players have not confirmed yet.
 #[derive(Clone, Debug)]
 pub struct Pending {
-    pub asked: Instant,
     /// When the player accepted it: only a reading taken after this can
     /// confirm it.
     pub done: Option<Instant>,
@@ -299,7 +298,15 @@ pub struct Pending {
     pub before: String,
 }
 
-/// How long an unconfirmed action shows as pending, at most.
+impl Pending {
+    /// Whether it still shows: until the player answers, however long
+    /// that takes, then until a reading confirms it.
+    fn shows(&self) -> bool {
+        self.done.is_none_or(|done| done.elapsed() < PENDING_LIMIT)
+    }
+}
+
+/// How long an accepted action waits for a reading to confirm it.
 const PENDING_LIMIT: Duration = Duration::from_secs(8);
 
 impl Default for Model {
@@ -406,9 +413,7 @@ impl Model {
 
     /// Whether an action under `key` waits for the players.
     pub fn busy(&self, key: &str) -> bool {
-        self.pending
-            .get(key)
-            .is_some_and(|p| p.asked.elapsed() < PENDING_LIMIT)
+        self.pending.get(key).is_some_and(Pending::shows)
     }
 
     /// Whether an edit of the group's queue is still out. Without a time
@@ -431,7 +436,7 @@ impl Model {
     pub fn changing(&self, group: &str) -> Option<&Pending> {
         self.pending
             .get(&format!("track:{group}"))
-            .filter(|p| p.asked.elapsed() < PENDING_LIMIT)
+            .filter(|p| p.shows())
     }
 
     /// Whether a group waits for its players: a track asked for, or a
@@ -466,7 +471,6 @@ impl Model {
         self.pending.insert(
             key,
             Pending {
-                asked: Instant::now(),
                 done: None,
                 preview,
                 before,
@@ -1525,7 +1529,8 @@ impl Worker {
                 self.last_settings.clear();
             }
             Command::Play(id) => {
-                self.client.transport(&ip(self, &id)?, "Play")?;
+                let uri = self.media.get(&id).map_or("", |m| m.uri.as_str());
+                self.start(&ip(self, &id)?, uri)?;
             }
             Command::Pause(id) => {
                 // A radio or a TV input cannot pause; it stops.
@@ -1576,9 +1581,10 @@ impl Worker {
                 let address = ip(self, &id)?;
                 if !self.on_queue(&id) {
                     self.client.set_uri(&address, &queue_uri(&id), "")?;
+                    self.media.remove(&id);
                 }
                 self.client.seek(&address, "TRACK_NR", &track.to_string())?;
-                self.client.transport(&address, "Play")?;
+                self.start(&address, &queue_uri(&id))?;
                 self.last_light.remove(&id);
             }
             Command::PlayMode(id, shuffle, repeat) => {
@@ -1656,7 +1662,8 @@ impl Worker {
                         .enqueue(&address, &item.uri, &item.metadata, None)?;
                     self.client.set_uri(&address, &queue, "")?;
                 } else if kind == Playing::Stream {
-                    self.client.set_uri(&address, &item.uri, &item.metadata)?;
+                    let load = || self.client.set_uri(&address, &item.uri, &item.metadata);
+                    or_again(load(), load)?;
                 } else {
                     let after = self.playing_track(&id);
                     let number = self
@@ -1668,7 +1675,7 @@ impl Worker {
                     self.client
                         .seek(&address, "TRACK_NR", &number.to_string())?;
                 }
-                self.client.transport(&address, "Play")?;
+                self.start(&address, &item.uri)?;
                 self.last_light.remove(&id);
                 self.media.remove(&id);
                 self.refresh_queue(true);
@@ -1681,25 +1688,7 @@ impl Worker {
             }
             Command::Join(uuid, coordinator) => {
                 self.regroup_soon();
-                let address = ip(self, &uuid)?;
-                // A player sometimes declines a join (code 1001) and takes
-                // it a moment later.
-                if let Err(error) = self.client.join(&address, &coordinator) {
-                    if !crate::sonos::refused(&error) {
-                        return Err(error);
-                    }
-                    log::info!("{error}");
-                    std::thread::sleep(Duration::from_millis(600));
-                    self.client.join(&address, &coordinator).map_err(|e| {
-                        step_refused(
-                            e,
-                            l(
-                                "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
-                                "Sonos did not add the room to the group. Try again in a moment.",
-                            ),
-                        )
-                    })?;
-                }
+                self.join(&ip(self, &uuid)?, &coordinator)?;
             }
             Command::Leave(uuid) => {
                 self.regroup_soon();
@@ -1772,6 +1761,23 @@ impl Worker {
         self.last_topology = Some(Instant::now() - Duration::from_secs(6));
     }
 
+    fn join(&self, address: &str, coordinator: &str) -> Result<(), String> {
+        let join = || self.client.join(address, coordinator);
+        or_again(join(), join).map_err(|e| {
+            step_refused(
+                e,
+                l(
+                    "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
+                    "Sonos did not add the room to the group. Try again in a moment.",
+                ),
+            )
+        })
+    }
+
+    fn start(&self, address: &str, uri: &str) -> Result<(), String> {
+        start(uri, |action| self.client.transport(address, action))
+    }
+
     /// Whether the group's player was last read playing its own queue.
     fn on_queue(&self, id: &str) -> bool {
         self.media.get(id).is_some_and(|m| m.uri == queue_uri(id))
@@ -1793,14 +1799,15 @@ impl Worker {
         let target = gone(self, to)?;
         self.regroup_soon();
         if !others.iter().any(|uuid| uuid == to) {
-            self.client.join(&target, id)?;
+            self.join(&target, id)?;
         }
         // The coordinator takes a moment to count the room in.
         let mut handed = Err(String::new());
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(600));
             handed = self.client.hand_over(&from, to);
-            if handed.is_ok() {
+            // Without an answer, the group may have been handed over.
+            if handed.as_ref().err().and_then(|e| refusal(e)).is_none() {
                 break;
             }
         }
@@ -2042,9 +2049,38 @@ pub fn move_track<T>(list: &mut Vec<T>, track: u32, before: u32) {
 /// How many queued tracks are read: a longer queue is cut there.
 pub const QUEUE_READ: u32 = 1000;
 
+/// Tries `again` once, a moment later, when the player declined: it often
+/// takes then what it just refused. Without an answer it may have acted,
+/// so nothing is sent twice.
+fn or_again(
+    first: Result<(), String>,
+    again: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match first {
+        Err(error) if refusal(&error).is_some() => {
+            log::info!("{error}");
+            std::thread::sleep(Duration::from_millis(600));
+            again()
+        }
+        other => other,
+    }
+}
+
+/// Starts `uri`, which the player has loaded. A radio refused with code
+/// 701 stays refused until it is stopped. A queue is never stopped: that
+/// sends it back to its first track.
+fn start(uri: &str, send: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
+    let first = send("Play");
+    let stuck = first.as_ref().is_err_and(|e| refusal(e) == Some(701));
+    if stuck && catalog::playing(uri) == Playing::Stream {
+        let _ = send("Stop");
+    }
+    or_again(first, || send("Play"))
+}
+
 /// A refused step becomes `plain`; other errors stay as they are.
 fn step_refused(error: String, plain: &str) -> String {
-    if crate::sonos::refused(&error) {
+    if refusal(&error).is_some() {
         log::info!("{error}");
         plain.to_string()
     } else {
@@ -2660,7 +2696,6 @@ mod tests {
     fn only_a_reading_after_the_player_took_the_order_confirms_it() {
         let asked = Instant::now();
         let mut pending = Pending {
-            asked,
             done: None,
             preview: None,
             before: "avant".into(),
@@ -3020,8 +3055,9 @@ mod tests {
         predict(&mut model, &remove);
         assert!(!model.accepts(&remove));
         // Still out when the display no longer shows it as pending.
-        let asked = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
-        model.pending.get_mut("queue:g").unwrap().asked = asked;
+        let accepted = Instant::now().checked_sub(Duration::from_secs(60));
+        model.pending.get_mut("queue:g").unwrap().done = accepted;
+        assert!(!model.busy("queue:g"));
         assert!(!model.accepts(&remove));
         model.set_queue("g".into(), Err("timeout".into()));
         model.pending.remove("queue:g");
@@ -3052,6 +3088,16 @@ mod tests {
         assert!(!model.accepts(&edit));
         crate::demo::respond(&mut model, &edit);
         assert!(model.accepts(&edit));
+    }
+
+    #[test]
+    fn the_demo_takes_another_favourite_after_the_first() {
+        let mut model = crate::demo::model();
+        let keep = Command::AddFavorite(model.queue.0.clone(), Item::default());
+        predict(&mut model, &keep);
+        assert!(model.busy("fav"));
+        crate::demo::respond(&mut model, &keep);
+        assert!(!model.busy("fav"));
     }
 
     #[test]
@@ -3201,6 +3247,48 @@ mod tests {
         assert_eq!(faded(30, 60), 15);
         assert_eq!(faded(30, 1), 1);
         assert_eq!(faded(30, 0), 0);
+    }
+
+    #[test]
+    fn a_refused_action_is_tried_once_more() {
+        let refusal = || Err("Play sur 192.0.2.21 : refusé par Sonos (code 701)".to_string());
+        assert_eq!(or_again(refusal(), || Ok(())), Ok(()));
+        assert_eq!(or_again(refusal(), refusal), refusal());
+    }
+
+    /// What `start` sends for `uri` when the player refuses the first
+    /// `Play` with `code`.
+    fn sent_after_refusal(uri: &str, code: u32) -> Vec<String> {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let started = start(uri, |action| {
+            sent.borrow_mut().push(action.to_string());
+            if sent.borrow().len() == 1 {
+                return Err(format!("Play sur 192.0.2.21 : refusé (code {code})"));
+            }
+            Ok(())
+        });
+        assert_eq!(started, Ok(()));
+        sent.into_inner()
+    }
+
+    #[test]
+    fn a_stuck_radio_is_stopped_before_the_second_try() {
+        let radio = "x-sonosapi-stream:station%3aFIP?sid=585";
+        assert_eq!(sent_after_refusal(radio, 701), ["Play", "Stop", "Play"]);
+        assert_eq!(sent_after_refusal(radio, 800), ["Play", "Play"]);
+    }
+
+    #[test]
+    fn a_queue_keeps_its_place_when_play_is_tried_again() {
+        let queue = queue_uri("RINCON_A");
+        assert_eq!(sent_after_refusal(&queue, 701), ["Play", "Play"]);
+    }
+
+    #[test]
+    fn an_action_without_an_answer_is_not_sent_twice() {
+        let silence = || Err("Play sur 192.0.2.21 : timeout: global".to_string());
+        assert_eq!(or_again(silence(), || panic!("sent twice")), silence());
+        assert_eq!(or_again(Ok(()), || panic!("sent twice")), Ok(()));
     }
 
     #[test]
