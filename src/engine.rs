@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::{self, Playing};
 use crate::history::{self, Store};
 use crate::i18n::{Lang, l};
-use crate::sonos::{Client, Item, Media, Member, Position, TopologyGroup, discover};
+use crate::sonos::{Client, Item, Media, Member, Position, TopologyGroup, discover, refusal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Playback {
@@ -1525,7 +1525,8 @@ impl Worker {
                 self.last_settings.clear();
             }
             Command::Play(id) => {
-                self.client.transport(&ip(self, &id)?, "Play")?;
+                let uri = self.media.get(&id).map_or("", |m| m.uri.as_str());
+                self.start(&ip(self, &id)?, uri)?;
             }
             Command::Pause(id) => {
                 // A radio or a TV input cannot pause; it stops.
@@ -1576,9 +1577,10 @@ impl Worker {
                 let address = ip(self, &id)?;
                 if !self.on_queue(&id) {
                     self.client.set_uri(&address, &queue_uri(&id), "")?;
+                    self.media.remove(&id);
                 }
                 self.client.seek(&address, "TRACK_NR", &track.to_string())?;
-                self.client.transport(&address, "Play")?;
+                self.start(&address, &queue_uri(&id))?;
                 self.last_light.remove(&id);
             }
             Command::PlayMode(id, shuffle, repeat) => {
@@ -1656,7 +1658,8 @@ impl Worker {
                         .enqueue(&address, &item.uri, &item.metadata, None)?;
                     self.client.set_uri(&address, &queue, "")?;
                 } else if kind == Playing::Stream {
-                    self.client.set_uri(&address, &item.uri, &item.metadata)?;
+                    let load = || self.client.set_uri(&address, &item.uri, &item.metadata);
+                    or_again(load(), load)?;
                 } else {
                     let after = self.playing_track(&id);
                     let number = self
@@ -1668,7 +1671,7 @@ impl Worker {
                     self.client
                         .seek(&address, "TRACK_NR", &number.to_string())?;
                 }
-                self.client.transport(&address, "Play")?;
+                self.start(&address, &item.uri)?;
                 self.last_light.remove(&id);
                 self.media.remove(&id);
                 self.refresh_queue(true);
@@ -1682,24 +1685,16 @@ impl Worker {
             Command::Join(uuid, coordinator) => {
                 self.regroup_soon();
                 let address = ip(self, &uuid)?;
-                // A player sometimes declines a join (code 1001) and takes
-                // it a moment later.
-                if let Err(error) = self.client.join(&address, &coordinator) {
-                    if !crate::sonos::refused(&error) {
-                        return Err(error);
-                    }
-                    log::info!("{error}");
-                    std::thread::sleep(Duration::from_millis(600));
-                    self.client.join(&address, &coordinator).map_err(|e| {
-                        step_refused(
-                            e,
-                            l(
-                                "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
-                                "Sonos did not add the room to the group. Try again in a moment.",
-                            ),
-                        )
-                    })?;
-                }
+                let join = || self.client.join(&address, &coordinator);
+                or_again(join(), join).map_err(|e| {
+                    step_refused(
+                        e,
+                        l(
+                            "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
+                            "Sonos did not add the room to the group. Try again in a moment.",
+                        ),
+                    )
+                })?;
             }
             Command::Leave(uuid) => {
                 self.regroup_soon();
@@ -1770,6 +1765,10 @@ impl Worker {
     /// once, when Sonos has not regrouped yet.
     fn regroup_soon(&mut self) {
         self.last_topology = Some(Instant::now() - Duration::from_secs(6));
+    }
+
+    fn start(&self, address: &str, uri: &str) -> Result<(), String> {
+        start(uri, |action| self.client.transport(address, action))
     }
 
     /// Whether the group's player was last read playing its own queue.
@@ -2042,9 +2041,38 @@ pub fn move_track<T>(list: &mut Vec<T>, track: u32, before: u32) {
 /// How many queued tracks are read: a longer queue is cut there.
 pub const QUEUE_READ: u32 = 1000;
 
+/// Tries `again` once, a moment later, when the player declined: it often
+/// takes then what it just refused. Without an answer it may have acted,
+/// so nothing is sent twice.
+fn or_again(
+    first: Result<(), String>,
+    again: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match first {
+        Err(error) if refusal(&error).is_some() => {
+            log::info!("{error}");
+            std::thread::sleep(Duration::from_millis(600));
+            again()
+        }
+        other => other,
+    }
+}
+
+/// Starts `uri`, which the player has loaded. A radio refused with code
+/// 701 stays refused until it is stopped. A queue is never stopped: that
+/// sends it back to its first track.
+fn start(uri: &str, send: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
+    let first = send("Play");
+    let stuck = first.as_ref().is_err_and(|e| refusal(e) == Some(701));
+    if stuck && catalog::playing(uri) == Playing::Stream {
+        let _ = send("Stop");
+    }
+    or_again(first, || send("Play"))
+}
+
 /// A refused step becomes `plain`; other errors stay as they are.
 fn step_refused(error: String, plain: &str) -> String {
-    if crate::sonos::refused(&error) {
+    if refusal(&error).is_some() {
         log::info!("{error}");
         plain.to_string()
     } else {
@@ -3201,6 +3229,48 @@ mod tests {
         assert_eq!(faded(30, 60), 15);
         assert_eq!(faded(30, 1), 1);
         assert_eq!(faded(30, 0), 0);
+    }
+
+    #[test]
+    fn a_refused_action_is_tried_once_more() {
+        let refusal = || Err("Play sur 192.0.2.21 : refusé par Sonos (code 701)".to_string());
+        assert_eq!(or_again(refusal(), || Ok(())), Ok(()));
+        assert_eq!(or_again(refusal(), refusal), refusal());
+    }
+
+    /// What `start` sends for `uri` when the player refuses the first
+    /// `Play` with `code`.
+    fn sent_after_refusal(uri: &str, code: u32) -> Vec<String> {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let started = start(uri, |action| {
+            sent.borrow_mut().push(action.to_string());
+            if sent.borrow().len() == 1 {
+                return Err(format!("Play sur 192.0.2.21 : refusé (code {code})"));
+            }
+            Ok(())
+        });
+        assert_eq!(started, Ok(()));
+        sent.into_inner()
+    }
+
+    #[test]
+    fn a_stuck_radio_is_stopped_before_the_second_try() {
+        let radio = "x-sonosapi-stream:station%3aFIP?sid=585";
+        assert_eq!(sent_after_refusal(radio, 701), ["Play", "Stop", "Play"]);
+        assert_eq!(sent_after_refusal(radio, 800), ["Play", "Play"]);
+    }
+
+    #[test]
+    fn a_queue_keeps_its_place_when_play_is_tried_again() {
+        let queue = queue_uri("RINCON_A");
+        assert_eq!(sent_after_refusal(&queue, 701), ["Play", "Play"]);
+    }
+
+    #[test]
+    fn an_action_without_an_answer_is_not_sent_twice() {
+        let silence = || Err("Play sur 192.0.2.21 : timeout: global".to_string());
+        assert_eq!(or_again(silence(), || panic!("sent twice")), silence());
+        assert_eq!(or_again(Ok(()), || panic!("sent twice")), Ok(()));
     }
 
     #[test]

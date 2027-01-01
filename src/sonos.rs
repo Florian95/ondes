@@ -120,10 +120,6 @@ pub struct Client {
     agent: ureq::Agent,
 }
 
-/// In an error, a player answered but would not do it, in each language
-/// the errors are written in.
-const REFUSED: [&str; 2] = ["refusé par Sonos", "refused by Sonos"];
-
 /// "Play sur 192.168.1.2 : …" or "Play on 192.168.1.2: …", as a player's
 /// error reads on screen.
 fn failure(action: &str, ip: &str, what: impl std::fmt::Display) -> String {
@@ -140,15 +136,26 @@ fn fault(body: &str) -> Option<u32> {
     body[start..end].trim().parse().ok()
 }
 
-/// Whether an error is a player declining the action, not a player out
-/// of reach.
-pub fn refused(error: &str) -> bool {
-    REFUSED.iter().any(|text| error.contains(text))
+/// The code an error carries when the player declined the action; none
+/// when the player is out of reach.
+pub fn refusal(error: &str) -> Option<u32> {
+    let (_, code) = error.rsplit_once("(code ")?;
+    code.strip_suffix(')')?.parse().ok()
+}
+
+/// How long a player may take to answer. To load or start something it
+/// first asks the music service, and gives up after some ten seconds.
+fn patience(action: &str) -> Duration {
+    match action {
+        "SetAVTransportURI" | "AddURIToQueue" | "Play" => Duration::from_secs(12),
+        _ => Duration::from_millis(2500),
+    }
 }
 
 impl Client {
     pub fn new() -> Self {
         let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_millis(2500)))
             .timeout_global(Some(Duration::from_millis(2500)))
             .build()
             .into();
@@ -179,6 +186,7 @@ impl Client {
             .post(&url)
             .config()
             .http_status_as_error(false)
+            .timeout_global(Some(patience(action)))
             .build()
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header(
@@ -195,14 +203,9 @@ impl Client {
         if status.is_success() {
             return Ok(text);
         }
-        Err(match fault(&text) {
-            Some(code) => failure(
-                action,
-                ip,
-                format!("{} (code {code})", crate::i18n::l(REFUSED[0], REFUSED[1])),
-            ),
-            None => failure(action, ip, format!("http status: {}", status.as_u16())),
-        })
+        let code = fault(&text).unwrap_or(status.as_u16().into());
+        let refused = crate::i18n::l("refusé par Sonos", "refused by Sonos");
+        Err(failure(action, ip, format!("{refused} (code {code})")))
     }
 
     /// A call on instance 0, as most actions of the transport and the
@@ -922,8 +925,19 @@ mod tests {
                     <errorCode>711</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>";
         assert_eq!(fault(body), Some(711));
         assert_eq!(fault("<html>Internal error</html>"), None);
-        assert!(refused("Next sur 192.0.2.21 : refusé par Sonos (code 711)"));
-        assert!(!refused("Next sur 192.0.2.21 : timeout: global"));
+        let refused = "Next sur 192.0.2.21 : refusé par Sonos (code 711)";
+        assert_eq!(refusal(refused), Some(711));
+        assert_eq!(refusal("Next sur 192.0.2.21 : timeout: global"), None);
+    }
+
+    #[test]
+    fn a_player_gets_time_to_reach_a_service() {
+        for action in ["SetAVTransportURI", "AddURIToQueue", "Play"] {
+            assert_eq!(patience(action), Duration::from_secs(12), "{action}");
+        }
+        for action in ["GetTransportInfo", "SetVolume", "Pause"] {
+            assert_eq!(patience(action), Duration::from_millis(2500), "{action}");
+        }
     }
     use super::*;
 
