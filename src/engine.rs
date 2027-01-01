@@ -892,7 +892,7 @@ impl Worker {
 
     fn fail(&self, error: String) {
         log::warn!("{error}");
-        self.with_model(|m| m.error = Some((error, Instant::now())));
+        self.with_model(|m| m.error = Some((plain(m, error), Instant::now())));
     }
 
     /// Whether the topology gives the room a sub, then rear speakers.
@@ -1539,33 +1539,12 @@ impl Worker {
                     self.client.transport(&address, "Stop")?;
                 }
             }
-            // Past the queue's ends, Sonos declines: say so plainly.
             Command::Next(id) => {
-                self.client
-                    .transport(&ip(self, &id)?, "Next")
-                    .map_err(|e| {
-                        step_refused(
-                            e,
-                            l(
-                                "Pas de titre suivant dans la file.",
-                                "No next track in the queue.",
-                            ),
-                        )
-                    })?;
+                self.client.transport(&ip(self, &id)?, "Next")?;
                 self.last_light.remove(&id);
             }
             Command::Previous(id) => {
-                self.client
-                    .transport(&ip(self, &id)?, "Previous")
-                    .map_err(|e| {
-                        step_refused(
-                            e,
-                            l(
-                                "Pas de titre précédent dans la file.",
-                                "No previous track in the queue.",
-                            ),
-                        )
-                    })?;
+                self.client.transport(&ip(self, &id)?, "Previous")?;
                 self.last_light.remove(&id);
             }
             Command::Seek(id, seconds) => {
@@ -2104,6 +2083,51 @@ fn start(uri: &str, send: impl Fn(&str) -> Result<(), String>) -> Result<(), Str
         let _ = send("Stop");
     }
     or_again(first, || send("Play"))
+}
+
+/// An error as the window says it. One that names a room's address comes
+/// straight from its player; the others are already written for people.
+fn plain(model: &Model, error: String) -> String {
+    let room_at = |word: &str| model.rooms().find(|r| word.trim_end_matches(':') == r.ip);
+    let Some(room) = error.split(' ').find_map(room_at) else {
+        return error;
+    };
+    let name = &room.name;
+    let action = error.split(' ').next().unwrap_or_default();
+    let (fr, en) = match (action, refusal(&error)) {
+        (_, None) => (
+            format!("«\u{a0}{name}\u{a0}» n'a pas répondu."),
+            format!("“{name}” did not answer."),
+        ),
+        ("Next", Some(711)) => (
+            "Pas de titre suivant dans la file.".into(),
+            "No next track in the queue.".into(),
+        ),
+        ("Previous", Some(711)) => (
+            "Pas de titre précédent dans la file.".into(),
+            "No previous track in the queue.".into(),
+        ),
+        ("Play" | "SetAVTransportURI", _) => (
+            format!("La lecture n'a pas démarré dans «\u{a0}{name}\u{a0}»."),
+            format!("Playback did not start in “{name}”."),
+        ),
+        ("AddURIToQueue", _) => (
+            "Ajout refusé : ce contenu n'est peut-être plus disponible.".into(),
+            "Not added: this may no longer be available.".into(),
+        ),
+        (_, Some(701 | 712)) => (
+            format!("Impossible avec ce qui joue dans «\u{a0}{name}\u{a0}»."),
+            format!("Not possible with what “{name}” is playing."),
+        ),
+        _ => (
+            format!("Sonos a refusé cette action dans «\u{a0}{name}\u{a0}»."),
+            format!("Sonos declined this action in “{name}”."),
+        ),
+    };
+    match crate::i18n::lang() {
+        Lang::Fr => fr,
+        Lang::En => en,
+    }
 }
 
 /// A refused step becomes `plain`; other errors stay as they are.
@@ -3324,6 +3348,60 @@ mod tests {
         }
         client.clear_queue(&ip).unwrap();
         client.set_play_mode(&ip, "NORMAL").unwrap();
+    }
+
+    #[test]
+    fn an_error_names_the_room_and_not_its_address() {
+        let model = one_group();
+        let said = |error: &str| plain(&model, error.to_string());
+        let refused = |action, code| {
+            said(&format!(
+                "{action} sur 10.0.0.2 : refusé par Sonos (code {code})"
+            ))
+        };
+        assert_eq!(
+            said("Play sur 10.0.0.2 : timeout: global"),
+            "«\u{a0}Bureau\u{a0}» n'a pas répondu."
+        );
+        assert_eq!(
+            said("Play on 10.0.0.2: timeout: global"),
+            "«\u{a0}Bureau\u{a0}» n'a pas répondu."
+        );
+        assert_eq!(
+            refused("Play", 701),
+            "La lecture n'a pas démarré dans «\u{a0}Bureau\u{a0}»."
+        );
+        assert_eq!(
+            refused("AddURIToQueue", 800),
+            "Ajout refusé : ce contenu n'est peut-être plus disponible."
+        );
+        assert_eq!(
+            refused("SetCrossfadeMode", 712),
+            "Impossible avec ce qui joue dans «\u{a0}Bureau\u{a0}»."
+        );
+        assert_eq!(
+            refused("SetVolume", 501),
+            "Sonos a refusé cette action dans «\u{a0}Bureau\u{a0}»."
+        );
+        // Already written for people.
+        let gone = "Cette pièce n'est plus sur le réseau.";
+        assert_eq!(said(gone), gone);
+    }
+
+    #[test]
+    fn only_the_end_of_the_queue_is_said_to_be_its_end() {
+        let model = one_group();
+        let next = |code| {
+            plain(
+                &model,
+                format!("Next sur 10.0.0.2 : refusé par Sonos (code {code})"),
+            )
+        };
+        assert_eq!(next(711), "Pas de titre suivant dans la file.");
+        assert_eq!(
+            next(701),
+            "Impossible avec ce qui joue dans «\u{a0}Bureau\u{a0}»."
+        );
     }
 
     #[test]
