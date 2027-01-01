@@ -145,9 +145,12 @@ pub fn refusal(error: &str) -> Option<u32> {
 
 /// How long a player may take to answer. To load or start something it
 /// first asks the music service, and gives up after some ten seconds.
+/// Handing a group over takes two seconds on a good day.
 fn patience(action: &str) -> Duration {
     match action {
-        "SetAVTransportURI" | "AddURIToQueue" | "Play" => Duration::from_secs(12),
+        "SetAVTransportURI" | "AddURIToQueue" | "Play" | "DelegateGroupCoordinationTo" => {
+            Duration::from_secs(12)
+        }
         _ => Duration::from_millis(2500),
     }
 }
@@ -453,7 +456,10 @@ impl Client {
             "DelegateGroupCoordinationTo",
             &with_source,
         )
-        .or_else(|_| self.act(ip, AV_TRANSPORT, "DelegateGroupCoordinationTo", &args))
+        .or_else(|error| match refusal(&error) {
+            Some(_) => self.act(ip, AV_TRANSPORT, "DelegateGroupCoordinationTo", &args),
+            None => Err(error),
+        })
     }
 
     // Rendering
@@ -931,8 +937,13 @@ mod tests {
     }
 
     #[test]
-    fn a_player_gets_time_to_reach_a_service() {
-        for action in ["SetAVTransportURI", "AddURIToQueue", "Play"] {
+    fn a_player_gets_time_for_its_slow_actions() {
+        for action in [
+            "SetAVTransportURI",
+            "AddURIToQueue",
+            "Play",
+            "DelegateGroupCoordinationTo",
+        ] {
             assert_eq!(patience(action), Duration::from_secs(12), "{action}");
         }
         for action in ["GetTransportInfo", "SetVolume", "Pause"] {

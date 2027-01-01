@@ -1688,17 +1688,7 @@ impl Worker {
             }
             Command::Join(uuid, coordinator) => {
                 self.regroup_soon();
-                let address = ip(self, &uuid)?;
-                let join = || self.client.join(&address, &coordinator);
-                or_again(join(), join).map_err(|e| {
-                    step_refused(
-                        e,
-                        l(
-                            "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
-                            "Sonos did not add the room to the group. Try again in a moment.",
-                        ),
-                    )
-                })?;
+                self.join(&ip(self, &uuid)?, &coordinator)?;
             }
             Command::Leave(uuid) => {
                 self.regroup_soon();
@@ -1771,6 +1761,19 @@ impl Worker {
         self.last_topology = Some(Instant::now() - Duration::from_secs(6));
     }
 
+    fn join(&self, address: &str, coordinator: &str) -> Result<(), String> {
+        let join = || self.client.join(address, coordinator);
+        or_again(join(), join).map_err(|e| {
+            step_refused(
+                e,
+                l(
+                    "Sonos n'a pas ajouté la pièce au groupe. Réessayez dans un instant.",
+                    "Sonos did not add the room to the group. Try again in a moment.",
+                ),
+            )
+        })
+    }
+
     fn start(&self, address: &str, uri: &str) -> Result<(), String> {
         start(uri, |action| self.client.transport(address, action))
     }
@@ -1796,14 +1799,15 @@ impl Worker {
         let target = gone(self, to)?;
         self.regroup_soon();
         if !others.iter().any(|uuid| uuid == to) {
-            self.client.join(&target, id)?;
+            self.join(&target, id)?;
         }
         // The coordinator takes a moment to count the room in.
         let mut handed = Err(String::new());
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(600));
             handed = self.client.hand_over(&from, to);
-            if handed.is_ok() {
+            // Without an answer, the group may have been handed over.
+            if handed.as_ref().err().and_then(|e| refusal(e)).is_none() {
                 break;
             }
         }
