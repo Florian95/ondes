@@ -1657,23 +1657,20 @@ impl Worker {
                 let queue = queue_uri(&id);
                 let kind = catalog::playing(&item.uri);
                 if kind == Playing::Collection || item.id.starts_with("SQ:") {
-                    self.client.clear_queue(&address)?;
-                    self.client
-                        .enqueue(&address, &item.uri, &item.metadata, None)?;
-                    self.client.set_uri(&address, &queue, "")?;
+                    replace_queue(&self.client, &address, &queue, &item)?;
                 } else if kind == Playing::Stream {
                     let load = || self.client.set_uri(&address, &item.uri, &item.metadata);
                     or_again(load(), load)?;
                 } else {
                     let after = self.playing_track(&id);
-                    let number = self
+                    let added = self
                         .client
                         .enqueue(&address, &item.uri, &item.metadata, after)?;
                     if after.is_none() {
                         self.client.set_uri(&address, &queue, "")?;
                     }
                     self.client
-                        .seek(&address, "TRACK_NR", &number.to_string())?;
+                        .seek(&address, "TRACK_NR", &added.first.to_string())?;
                 }
                 self.start(&address, &item.uri)?;
                 self.last_light.remove(&id);
@@ -2064,6 +2061,37 @@ fn or_again(
         }
         other => other,
     }
+}
+
+/// Loads a queue with an album or a playlist alone. The old tracks leave
+/// once the new ones are in: when a service refuses the album, the queue
+/// stays as it was.
+fn replace_queue(client: &Client, ip: &str, queue: &str, item: &Item) -> Result<(), String> {
+    let added = client.enqueue(ip, &item.uri, &item.metadata, None)?;
+    // Loading the queue again would start its old track over.
+    let _ = client.transport(ip, "Stop");
+    client.set_uri(ip, queue, "")?;
+    if added.before == 0 {
+        return Ok(());
+    }
+    let mode = client.play_mode(ip)?;
+    if !parse_play_mode(&mode).0 {
+        return client.remove_first(ip, added.before);
+    }
+    // Shuffle scatters the old tracks among the new ones. In order, they
+    // come first again.
+    client.set_play_mode(ip, "NORMAL")?;
+    let dropped = client.remove_first(ip, added.before).and_then(|()| {
+        // Shuffle starts from the current track: any of them, not always
+        // the album's first.
+        let micros = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |since| since.subsec_micros());
+        let any = micros % added.count.max(1) + 1;
+        client.seek(ip, "TRACK_NR", &any.to_string())
+    });
+    client.set_play_mode(ip, &mode)?;
+    dropped
 }
 
 /// Starts `uri`, which the player has loaded. A radio refused with code
@@ -3247,6 +3275,55 @@ mod tests {
         assert_eq!(faded(30, 60), 15);
         assert_eq!(faded(30, 1), 1);
         assert_eq!(faded(30, 0), 0);
+    }
+
+    /// Against a real room, stopped and with an empty queue. Nothing
+    /// plays; the room is left with its empty queue loaded:
+    /// `ONDES_LIVE_ROOM="Bureau" cargo test refused_album -- --ignored`.
+    #[test]
+    #[ignore = "needs speakers on the network"]
+    fn a_refused_album_leaves_the_queue_of_a_real_room() {
+        let name = std::env::var("ONDES_LIVE_ROOM").expect("ONDES_LIVE_ROOM");
+        let client = Client::new();
+        let seed = discover(Duration::from_secs(5)).unwrap();
+        let topology = client.topology(&seed).unwrap();
+        let mut rooms = topology.iter().flat_map(|g| &g.members);
+        let room = rooms.find(|m| m.name == name).expect("the room exists");
+        let ip = room.ip.clone();
+        let queue = queue_uri(&room.uuid);
+        let tracks = || client.browse(&ip, "Q:0", QUEUE_READ).unwrap();
+        assert_eq!(client.transport_state(&ip).unwrap(), "STOPPED");
+        assert!(tracks().is_empty(), "pick a room with an empty queue");
+
+        let favorites = client.browse(&ip, "FV:2", 500).unwrap();
+        let favorite = |scheme| favorites.iter().find(|f| f.uri.starts_with(scheme));
+        let old = favorite("x-sonos-http:").expect("a track among the favourites");
+        let album = favorite("x-rincon-cpcontainer:").expect("an album or a playlist");
+        let gone = Item {
+            uri: "x-rincon-cpcontainer:1006206cplaylist%3a0?sid=31".into(),
+            ..album.clone()
+        };
+
+        for mode in ["NORMAL", "SHUFFLE"] {
+            client.clear_queue(&ip).unwrap();
+            client.set_uri(&ip, &queue, "").unwrap();
+            for _ in 0..3 {
+                client.enqueue(&ip, &old.uri, &old.metadata, None).unwrap();
+            }
+            client.set_play_mode(&ip, mode).unwrap();
+
+            let refused = replace_queue(&client, &ip, &queue, &gone).unwrap_err();
+            assert!(refusal(&refused).is_some(), "{refused}");
+            assert_eq!(tracks().len(), 3);
+
+            replace_queue(&client, &ip, &queue, album).unwrap();
+            assert!(!tracks().is_empty());
+            assert!(tracks().iter().all(|track| track.uri != old.uri));
+            assert_eq!(client.play_mode(&ip).unwrap(), mode);
+            println!("{mode}: {}", client.position(&ip).unwrap().title);
+        }
+        client.clear_queue(&ip).unwrap();
+        client.set_play_mode(&ip, "NORMAL").unwrap();
     }
 
     #[test]

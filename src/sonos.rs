@@ -129,6 +129,16 @@ fn failure(action: &str, ip: &str, what: impl std::fmt::Display) -> String {
     }
 }
 
+/// What an addition did to a queue.
+#[derive(Debug, PartialEq)]
+pub struct Added {
+    /// The number of the first track added.
+    pub first: u32,
+    pub count: u32,
+    /// How many tracks the queue held before.
+    pub before: u32,
+}
+
 /// The UPnP error code of a refusal (`<errorCode>711</errorCode>`).
 fn fault(body: &str) -> Option<u32> {
     let start = body.find("<errorCode>")? + "<errorCode>".len();
@@ -369,9 +379,14 @@ impl Client {
         self.act(ip, AV_TRANSPORT, "RemoveAllTracksFromQueue", &[])
     }
 
-    /// Adds to the queue at its end, or right after `after` when given,
-    /// and returns the number of the first track added.
-    pub fn enqueue(&self, ip: &str, uri: &str, metadata: &str, after: Option<u32>) -> Result<u32> {
+    /// Adds to the queue at its end, or right after `after` when given.
+    pub fn enqueue(
+        &self,
+        ip: &str,
+        uri: &str,
+        metadata: &str,
+        after: Option<u32>,
+    ) -> Result<Added> {
         let (first, next) = match after {
             Some(track) => ((track + 1).to_string(), "1"),
             None => ("0".to_string(), "0"),
@@ -387,9 +402,21 @@ impl Client {
                 ("EnqueueAsNext", next),
             ],
         )?;
-        Ok(field(&xml, "FirstTrackNumberEnqueued")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(1))
+        Ok(parse_added(&xml))
+    }
+
+    /// Removes the queue's first `count` tracks.
+    pub fn remove_first(&self, ip: &str, count: u32) -> Result<()> {
+        self.act(
+            ip,
+            AV_TRANSPORT,
+            "RemoveTrackRangeFromQueue",
+            &[
+                ("UpdateID", "0"),
+                ("StartingIndex", "1"),
+                ("NumberOfTracks", &count.to_string()),
+            ],
+        )
     }
 
     pub fn remove_from_queue(&self, ip: &str, track: u32) -> Result<()> {
@@ -778,6 +805,15 @@ fn clock(text: &str) -> Option<u32> {
     (parts >= 2).then_some(seconds)
 }
 
+fn parse_added(xml: &str) -> Added {
+    let count = num(xml, "NumTracksAdded");
+    Added {
+        first: num(xml, "FirstTrackNumberEnqueued"),
+        count,
+        before: num::<u32>(xml, "NewQueueLength").saturating_sub(count),
+    }
+}
+
 fn parse_topology(xml: &str) -> Result<Vec<TopologyGroup>> {
     let document = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let mut groups = Vec::new();
@@ -1033,6 +1069,19 @@ mod tests {
         let long = "<root><device><modelName>Sonos Play:5</modelName></device></root>";
         assert_eq!(parse_model(long).as_deref(), Some("Play:5"));
         assert_eq!(parse_model("<root/>"), None);
+    }
+
+    #[test]
+    fn an_addition_tells_what_the_queue_held_before() {
+        // In shuffle, a player adds after the track playing (here the
+        // second of four), not at the end.
+        let xml = "<u:AddURIToQueueResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><FirstTrackNumberEnqueued>3</FirstTrackNumberEnqueued><NumTracksAdded>184</NumTracksAdded><NewQueueLength>188</NewQueueLength></u:AddURIToQueueResponse>";
+        let added = Added {
+            first: 3,
+            count: 184,
+            before: 4,
+        };
+        assert_eq!(parse_added(xml), added);
     }
 
     #[test]
