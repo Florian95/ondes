@@ -289,7 +289,6 @@ pub struct Model {
 /// An action the players have not confirmed yet.
 #[derive(Clone, Debug)]
 pub struct Pending {
-    pub asked: Instant,
     /// When the player accepted it: only a reading taken after this can
     /// confirm it.
     pub done: Option<Instant>,
@@ -299,7 +298,15 @@ pub struct Pending {
     pub before: String,
 }
 
-/// How long an unconfirmed action shows as pending, at most.
+impl Pending {
+    /// Whether it still shows: until the player answers, however long
+    /// that takes, then until a reading confirms it.
+    fn shows(&self) -> bool {
+        self.done.is_none_or(|done| done.elapsed() < PENDING_LIMIT)
+    }
+}
+
+/// How long an accepted action waits for a reading to confirm it.
 const PENDING_LIMIT: Duration = Duration::from_secs(8);
 
 impl Default for Model {
@@ -406,9 +413,7 @@ impl Model {
 
     /// Whether an action under `key` waits for the players.
     pub fn busy(&self, key: &str) -> bool {
-        self.pending
-            .get(key)
-            .is_some_and(|p| p.asked.elapsed() < PENDING_LIMIT)
+        self.pending.get(key).is_some_and(Pending::shows)
     }
 
     /// Whether an edit of the group's queue is still out. Without a time
@@ -431,7 +436,7 @@ impl Model {
     pub fn changing(&self, group: &str) -> Option<&Pending> {
         self.pending
             .get(&format!("track:{group}"))
-            .filter(|p| p.asked.elapsed() < PENDING_LIMIT)
+            .filter(|p| p.shows())
     }
 
     /// Whether a group waits for its players: a track asked for, or a
@@ -466,7 +471,6 @@ impl Model {
         self.pending.insert(
             key,
             Pending {
-                asked: Instant::now(),
                 done: None,
                 preview,
                 before,
@@ -2688,7 +2692,6 @@ mod tests {
     fn only_a_reading_after_the_player_took_the_order_confirms_it() {
         let asked = Instant::now();
         let mut pending = Pending {
-            asked,
             done: None,
             preview: None,
             before: "avant".into(),
@@ -3048,8 +3051,9 @@ mod tests {
         predict(&mut model, &remove);
         assert!(!model.accepts(&remove));
         // Still out when the display no longer shows it as pending.
-        let asked = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
-        model.pending.get_mut("queue:g").unwrap().asked = asked;
+        let accepted = Instant::now().checked_sub(Duration::from_secs(60));
+        model.pending.get_mut("queue:g").unwrap().done = accepted;
+        assert!(!model.busy("queue:g"));
         assert!(!model.accepts(&remove));
         model.set_queue("g".into(), Err("timeout".into()));
         model.pending.remove("queue:g");
@@ -3080,6 +3084,16 @@ mod tests {
         assert!(!model.accepts(&edit));
         crate::demo::respond(&mut model, &edit);
         assert!(model.accepts(&edit));
+    }
+
+    #[test]
+    fn the_demo_takes_another_favourite_after_the_first() {
+        let mut model = crate::demo::model();
+        let keep = Command::AddFavorite(model.queue.0.clone(), Item::default());
+        predict(&mut model, &keep);
+        assert!(model.busy("fav"));
+        crate::demo::respond(&mut model, &keep);
+        assert!(!model.busy("fav"));
     }
 
     #[test]
